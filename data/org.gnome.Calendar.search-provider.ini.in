@@ -1,0 +1,6 @@
+[Shell Search Provider]
+Icon=@appid@
+DesktopId=@appid@.desktop
+BusName=@appid@
+ObjectPath=@objectpath@
+Version=2

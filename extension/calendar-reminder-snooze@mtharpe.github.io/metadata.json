@@ -1,0 +1,7 @@
+{
+  "uuid": "calendar-reminder-snooze@mtharpe.github.io",
+  "name": "Calendar Reminder Snooze",
+  "description": "Snooze all reminders for one Calendar event until 5 minutes before start, at start, or for a chosen delay. Included with the custom Calendar installation.",
+  "shell-version": ["50", "51"],
+  "version": 2
+}

@@ -1,0 +1,238 @@
+{
+    "app-id": "io.github.mtharpe.gnome_calendar.Devel",
+    "runtime": "org.gnome.Platform",
+    "runtime-version": "51",
+    "sdk": "org.gnome.Sdk",
+    "command": "gnome-calendar",
+    "tags": [
+        "devel"
+    ],
+    "finish-args": [
+        "--device=dri",
+        "--share=ipc",
+        "--share=network",
+        "--socket=fallback-x11",
+        "--socket=wayland",
+        "--system-talk-name=org.freedesktop.login1",
+        "--system-talk-name=org.freedesktop.timedate1",
+        "--talk-name=org.gnome.ControlCenter",
+        "--talk-name=org.gnome.Settings",
+        "--talk-name=org.gnome.evolution.dataserver.AddressBook9",
+        "--talk-name=org.gnome.evolution.dataserver.Calendar8",
+        "--talk-name=org.gnome.evolution.dataserver.Sources5",
+        "--talk-name=org.gnome.evolution.dataserver.Subprocess.Backend.*",
+        "--talk-name=org.gnome.OnlineAccounts",
+        "--talk-name=org.freedesktop.secrets",
+        "--talk-name=org.gnome.SettingsDaemon.Color",
+        "--talk-name=org.gnome.evolution.dataserver.AddressBook10"
+    ],
+    "cleanup": [
+        "/include",
+        "/lib/pkgconfig",
+        "/share/pkgconfig",
+        "/share/aclocal",
+        "/man",
+        "/share/man",
+        "/share/gtk-doc",
+        "*.la",
+        "*.a"
+    ],
+    "modules": [
+        {
+            "name": "geocode-glib",
+            "buildsystem": "meson",
+            "config-opts": [
+                "-Denable-gtk-doc=false",
+                "-Denable-introspection=false",
+                "-Denable-installed-tests=false",
+                "-Dsoup2=false"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://download.gnome.org/sources/geocode-glib/3.26/geocode-glib-3.26.4.tar.xz",
+                    "sha256": "2d9a6826d158470449a173871221596da0f83ebdcff98b90c7049089056a37aa",
+                    "x-checker-data": {
+                        "type": "gnome",
+                        "name": "geocode-glib"
+                    }
+                }
+            ]
+        },
+        {
+            "name": "libgweather",
+            "buildsystem": "meson",
+            "config-opts": [
+                "-Denable_vala=false",
+                "-Dgtk_doc=false",
+                "-Dtests=false"
+            ],
+            "modules": [
+                {
+                    "name": "gweather-locations",
+                    "buildsystem": "meson",
+                    "sources": [
+                        {
+                            "type": "archive",
+                            "url": "https://download.gnome.org/sources/gweather-locations/2026/gweather-locations-2026.2.tar.xz",
+                            "sha256": "e7570a3661e0a752a06387b2032585cf588fc56770b1f9f39f1a55d17b2835fe",
+                            "x-checker-data": {
+                                "type": "gnome",
+                                "name": "gweather-locations"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://download.gnome.org/sources/libgweather/4.6/libgweather-4.6.0.tar.xz",
+                    "sha256": "7f5d0e8c9685ef2ff46c2f3a57cae48d7bf3540b2d83921f889ef28e6a876788",
+                    "x-checker-data": {
+                        "type": "gnome",
+                        "name": "libgweather",
+                        "version-scheme": "odd-minor-is-unstable",
+                        "versions": {
+                            "<": "40.0",
+                            ">=": "4.0.0"
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "libical",
+            "cleanup": [
+                "/lib/cmake"
+            ],
+            "buildsystem": "cmake-ninja",
+            "config-opts": [
+                "-DCMAKE_INSTALL_LIBDIR:PATH=/app/lib",
+                "-DBUILD_SHARED_LIBS=On",
+                "-DICAL_BUILD_DOCS=False",
+                "-DWITH_CXX_BINDINGS=False"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://github.com/libical/libical/releases/download/v3.0.20/libical-3.0.20.tar.gz",
+                    "sha256": "e73de92f5a6ce84c1b00306446b290a2b08cdf0a80988eca0a2c9d5c3510b4c2",
+                    "x-checker-data": {
+                        "type": "anitya",
+                        "project-id": 1637,
+                        "url-template": "https://github.com/libical/libical/releases/download/v$version/libical-$version.tar.gz"
+                    }
+                }
+            ]
+        },
+        {
+            "name": "gcr",
+            "buildsystem": "meson",
+            "config-opts": [
+                "-Dgtk_doc=false",
+                "-Dintrospection=false",
+                "-Dvapi=false"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://download.gnome.org/sources/gcr/4.4/gcr-4.4.1.tar.xz",
+                    "sha256": "c4442c15d4330f17a1f5194df08c576877af68412ab2521446a93bd5e24c931b",
+                    "x-checker-data": {
+                        "type": "gnome",
+                        "name": "gcr"
+                    }
+                }
+            ]
+        },
+        {
+            "name": "evolution-data-server",
+            "buildsystem": "cmake-ninja",
+            "cleanup": [
+                "/share/GConf"
+            ],
+            "config-opts": [
+                "-DENABLE_CANBERRA=OFF",
+                "-DENABLE_GOA=OFF",
+                "-DENABLE_DOT_LOCKING=OFF",
+                "-DENABLE_FILE_LOCKING=fcntl",
+                "-DENABLE_GTK=OFF",
+                "-DENABLE_GTK4=ON",
+                "-DENABLE_GOOGLE=OFF",
+                "-DENABLE_VALA_BINDINGS=OFF",
+                "-DENABLE_WEATHER=OFF",
+                "-DWITH_OPENLDAP=OFF",
+                "-DWITH_LIBDB=OFF",
+                "-DENABLE_INTROSPECTION=OFF",
+                "-DENABLE_INSTALLED_TESTS=OFF",
+                "-DENABLE_GTK_DOC=OFF",
+                "-DENABLE_EXAMPLES=OFF",
+                "-DENABLE_OAUTH2_WEBKITGTK4=OFF",
+                "-DENABLE_OAUTH2_WEBKITGTK=OFF"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://download.gnome.org/sources/evolution-data-server/3.62/evolution-data-server-3.62.0.tar.xz",
+                    "sha256": "78be88e9a511f5afe7ff2e363eade84b622dd0282647fc576edb2d4ff2962cba",
+                    "x-checker-data": {
+                        "type": "gnome",
+                        "version-scheme": "odd-minor-is-unstable",
+                        "name": "evolution-data-server"
+                    }
+                }
+            ]
+        },
+        {
+            "name": "gnome-calendar",
+            "buildsystem": "meson",
+            "sources": [
+                {
+                    "type": "dir",
+                    "path": "../",
+                    "skip": [
+                        ".git",
+                        ".superpowers",
+                        "build",
+                        "build-delete-lifecycle",
+                        "build-owned-cleanup",
+                        "dist",
+                        ".flatpak-builder",
+                        "repo"
+                    ]
+                }
+            ],
+            "config-opts": [
+                "-Dprofile=development"
+            ],
+            "run-tests": true,
+            "test-rule": "",
+            "test-commands": [
+                "if [ -f tools/run-build-sdk-tests.sh ]; then script=tools/run-build-sdk-tests.sh; else script=../tools/run-build-sdk-tests.sh; fi; sh \"$script\""
+            ],
+            "build-options": {
+                "env": {
+                    "GTK_A11Y": "none",
+                    "ADW_DISABLE_PORTAL": "1",
+                    "GDK_DEBUG": "no-portals",
+                    "NO_AT_BRIDGE": "1"
+                }
+            }
+        },
+        {
+            "name": "calendar-reminder-extension",
+            "buildsystem": "simple",
+            "build-commands": [
+                "install -d /app/share/gnome-calendar/calendar-reminder-snooze@mtharpe.github.io",
+                "install -m644 extension.js snooze.js stylesheet.css metadata.json /app/share/gnome-calendar/calendar-reminder-snooze@mtharpe.github.io/"
+            ],
+            "sources": [
+                {
+                    "type": "dir",
+                    "path": "../extension/calendar-reminder-snooze@mtharpe.github.io"
+                }
+            ]
+        }
+    ]
+}

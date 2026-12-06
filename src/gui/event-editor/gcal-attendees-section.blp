@@ -1,0 +1,36 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GcalAttendeesSection: $GcalEventEditorSection {
+  title: _("Participants");
+  description: _("Invitations are sent when you save the event.");
+  $GcalOrganizerRow organizer_row {
+    organizer: bind template.organizer;
+  }
+
+  $GcalAttendeeSummaryRow summary_row {
+    title: _("Participants");
+    attendees: bind template.attendees;
+    filter-flags: GCAL_EVENT_ATTENDEE_TYPE_FILTER_PERSON;
+    visible: false;
+  }
+
+  Adw.EntryRow email_entry {
+    title: _("Participant Email");
+    input-purpose: email;
+    [suffix]
+    Button {
+      icon-name: "list-add-symbolic";
+      tooltip-text: _("Add Participant");
+      valign: center;
+      styles ["flat"]
+      clicked => $on_participant_add(template);
+    }
+  }
+
+  $GcalAttendeeSummaryRow {
+    title: _("Resources");
+    attendees: bind template.attendees;
+    filter-flags: GCAL_EVENT_ATTENDEE_TYPE_FILTER_RESOURCE;
+  }
+}

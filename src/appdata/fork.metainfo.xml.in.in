@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Metainfo of the public fork identity (#73). The private org.gnome.Calendar
+     identity keeps org.gnome.Calendar.metainfo.xml.in.in unchanged. -->
+<component type="desktop-application">
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <id>@appid@</id>
+
+  <developer id="io.github.mtharpe">
+    <name>mtharpe</name>
+  </developer>
+
+  <name>@name@</name>
+  <summary>Manage your schedule and video meetings</summary>
+
+  <description>
+    <p>
+      A calendar for the GNOME desktop that creates your video meetings and keeps them in step
+      with your events. Add a Zoom or Google Meet meeting from the event editor, and moving,
+      editing or cancelling the event, or a whole recurring series from one date on, updates
+      the meeting with it.
+    </p>
+    <p>
+      It works with the calendars you already have: it builds on the Evolution data server, so
+      calendars from GNOME Online Accounts (Google, Nextcloud, Microsoft), CalDAV / WebDAV
+      servers and local calendars all appear, alongside a month view, a week timetable and an
+      agenda list. You can answer invitations, keep notes on them, and snooze reminders.
+    </p>
+    <p>
+      This is an independent fork based on GNOME Calendar. It is not made or endorsed by the
+      GNOME Project, Zoom or Google.
+    </p>
+  </description>
+
+  <keywords>
+    <keyword>calendars</keyword>
+    <keyword>events</keyword>
+    <keyword>meetings</keyword>
+    <keyword>appointments</keyword>
+    <keyword>scheduling</keyword>
+    <keyword>agenda</keyword>
+    <keyword>reminders</keyword>
+    <keyword>video conferencing</keyword>
+    <keyword translate="no">Zoom</keyword>
+    <keyword translate="no">Google Meet</keyword>
+    <keyword translate="no">iCalendar</keyword>
+    <keyword translate="no">CalDAV</keyword>
+    <keyword translate="no">Nextcloud</keyword>
+  </keywords>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#7fd1cc</color>
+    <color type="primary" scheme_preference="dark">#0e5a5a</color>
+  </branding>
+
+  <url type="homepage">https://github.com/mtharpe/gnome-calendar-fork</url>
+  <url type="bugtracker">https://github.com/mtharpe/gnome-calendar-fork/issues</url>
+  <url type="vcs-browser">https://github.com/mtharpe/gnome-calendar-fork</url>
+
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+
+  <recommends>
+    <internet>always</internet>
+  </recommends>
+
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+
+  <translation type="gettext">gnome-calendar</translation>
+  <launchable type="desktop-id">@appid@.desktop</launchable>
+  <provides>
+    <binary>gnome-calendar</binary>
+  </provides>
+
+  <content_rating type="oars-1.1" />
+
+  <update_contact>https://github.com/mtharpe/gnome-calendar-fork/issues</update_contact>
+
+  <releases>
+    <release date="2026-12-05" version="52~alpha" type="development">
+      <description translate="no">
+        <p>First build under the fork's own application ID, based on GNOME Calendar 52.alpha.</p>
+      </description>
+    </release>
+  </releases>
+</component>

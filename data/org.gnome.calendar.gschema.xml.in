@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="@GETTEXT_PACKAGE@">
+  <schema id="org.gnome.calendar" path="/org/gnome/calendar/">
+    <key name="window-maximized" type="b">
+      <default>true</default>
+      <summary>Window maximized</summary>
+      <description>Window maximized state</description>
+    </key>
+    <key name="window-size" type="(ii)">
+      <default>(768, 600)</default>
+      <summary>Window size</summary>
+      <description>Window size (width and height).</description>
+    </key>
+    <key name="active-view" enum="org.gnome.calendar.GcalWindowView">
+      <default>'month'</default>
+      <summary>Type of the active view</summary>
+      <description>Type of the active window view, default value is: monthly view</description>
+    </key>
+    <key name="weather-settings" type="(bbsmv)">
+      <default>(true, true, '', nothing)</default>
+      <summary>Weather Service Configuration</summary>
+      <description>Whether weather reports are shown, automatic locations are used and a location-name</description>
+    </key>
+    <key name="week-view-zoom-level" type="d">
+      <default>1.0</default>
+      <summary>Zoom level of the week grid</summary>
+      <description>The current zoom level of the week grid</description>
+    </key>
+    <key name="month-view-n-week-rows" type="u">
+      <range min="2" max="20"/>
+      <default>5</default>
+      <summary>Number of week rows displayed by the Month view</summary>
+      <description>The current number of week rows displayed by the Month view</description>
+    </key>
+    <key name="hide-declined-events" type="b">
+      <default>true</default>
+      <summary>Hide events the user declined</summary>
+      <description>Whether calendar views hide meetings whose attendee status for the user is DECLINED.</description>
+    </key>
+    <key name="muted-notification-sources" type="as">
+      <default>[]</default>
+      <summary>Calendars that do not send desktop notifications</summary>
+      <description>Source UIDs of calendars whose reminders do not send desktop notifications.</description>
+    </key>
+    <key name="dismissed-reminder-copies" type="as">
+      <default>[]</default>
+      <summary>Reminders withdrawn with the series reminder they repeat</summary>
+      <description>Internal. A meeting changed on its own can keep a copy of its series' fixed-time reminder. Dismissing the series' reminder withdraws such copies on this computer only, each recorded with its trigger time until its meeting ends.</description>
+    </key>
+  </schema>
+</schemalist>

@@ -1,0 +1,48 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GcalConferenceSection: $GcalEventEditorSection {
+  title: _("Video Conferencing");
+
+  Adw.ButtonRow add_row {
+    title: _("Add Video Conference");
+    start-icon-name: "list-add-symbolic";
+    activated => $on_add_activated(template);
+  }
+
+  Adw.ComboRow connection_row {
+    use-markup: false;
+    title: _("Service");
+    use-subtitle: true;
+    notify::selected => $on_selected_changed(template);
+  }
+
+  Adw.ActionRow join_row {
+    use-markup: false;
+    title: _("Conference Link");
+    subtitle-lines: 2;
+    visible: false;
+
+    [suffix]
+    LinkButton join_button {
+      label: _("Join");
+      valign: center;
+      accessibility {
+        label: _("Join video conference");
+      }
+    }
+  }
+
+  Adw.ButtonRow remove_row {
+    title: _("Remove Video Conference");
+    start-icon-name: "list-remove-symbolic";
+    visible: false;
+    activated => $on_remove_activated(template);
+  }
+
+  Adw.ButtonRow setup_row {
+    title: _("Manage Conference Connections…");
+    start-icon-name: "preferences-system-symbolic";
+    activated => $on_setup_activated(template);
+  }
+}

@@ -1,0 +1,52 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GcalConferenceSettings: Adw.PreferencesDialog {
+  title: _("Video Conferencing");
+  content-width: 620;
+  content-height: 740;
+
+  Adw.PreferencesPage {
+    title: _("Video Conferencing");
+    icon-name: "camera-video-symbolic";
+
+    Adw.PreferencesGroup status_group {
+      visible: false;
+      Adw.ActionRow status_row {
+        use-markup: false;
+        subtitle-lines: 0;
+      }
+    }
+    Adw.PreferencesGroup signin_group {
+      visible: false;
+      Adw.ActionRow signin_row {
+        title: _("Waiting for Sign-In");
+        use-markup: false;
+        subtitle-lines: 0;
+
+        [prefix]
+        Gtk.Spinner {
+          spinning: true;
+          valign: center;
+        }
+
+        [suffix]
+        Gtk.Button signin_cancel {
+          label: _("Cancel");
+          valign: center;
+        }
+      }
+    }
+    Adw.PreferencesGroup attention_group {
+      title: _("Needs Attention");
+      visible: false;
+    }
+    Adw.PreferencesGroup accounts_group {
+      title: _("Your Accounts");
+      visible: false;
+    }
+    Adw.PreferencesGroup connect_group {
+      title: _("Connect an Account");
+    }
+  }
+}

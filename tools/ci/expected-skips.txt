@@ -1,0 +1,9 @@
+# Tests allowed to SKIP (meson exit status 77), one name per line
+# (tools/ci/check-test-results.py). A skip not listed here fails the check, so a
+# test that quietly starts skipping cannot hide inside --min-tests. An empty file
+# means no skips are allowed.
+#
+# Both skip when CALENDAR_TEST_NO_FLATPAK_PORTAL=1, which tools/run-sdk-tests.sh
+# sets in CI and in ./build.sh (no Flatpak portal in the SDK sandbox):
+conference-web-flow
+conference-zoom-web

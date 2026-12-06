@@ -1,0 +1,248 @@
+# Runs the native test suite in the GNOME 51 SDK on every push to main and every
+# pull request, in the development and the release (assertions on) configuration.
+# The job fails only for failures that are not in tools/ci/known-failures.txt.
+# Pushes to ci/** branches and manual runs are for trying workflow changes.
+name: Tests
+
+on:
+  push:
+    # ci/** lets a workflow change be tried on its branch: workflow_dispatch
+    # only works once the workflow file is on the default branch.
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+  # Release calls this workflow, so a release is only published from a commit
+  # whose tests passed in the same run.
+  workflow_call:
+
+# A newer push to the same ref makes the older run pointless: cancel it to save minutes.
+# Not when Release called this workflow (a called workflow sees the caller's name in
+# github.workflow): a second release run must never cancel the tests a release waits on.
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow != 'Release' }}
+
+permissions:
+  contents: read
+
+env:
+  CALENDAR_CI: "1"
+  # The suite is baselined in UTC (the container and its flatpak sandbox are in
+  # UTC). The tooling step installs tzdata and links /etc/localtime to UTC, as the
+  # development container has, so the app can name its local zone; the minimal
+  # Fedora image has neither, and the editor tests then read "14:00 (UTC)".
+
+defaults:
+  run:
+    # bash with -e -o pipefail, so `check-test-results.py | tee` keeps its exit status.
+    shell: bash
+
+jobs:
+  sdk-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # The same Fedora release as the development container, which has the
+    # flatpak-builder (1.4.12) this build is known to work with; Ubuntu's 1.4.4
+    # installs libraries into lib64 and breaks the dependency build.
+    # Pinned by digest (the multi-arch index of fedora:45, 2026-12-05), so an
+    # upstream image update cannot change the test environment unannounced. The
+    # same digest is in the wayland-popover job and in release.yml; bump all three
+    # together, see "Bumping the Fedora image" in docs/development/custom-calendar.md.
+    # --privileged: flatpak-builder runs bwrap, which needs it inside the container.
+    container:
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+      options: --privileged
+    steps:
+      - name: Install Flatpak tooling
+        run: |
+          dnf install -y --setopt=install_weak_deps=False flatpak flatpak-builder elfutils git openssh-clients tar zstd xz python3 python3-pyyaml findutils tzdata util-linux-core
+          # Same as the development container.
+          ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Self-test the test-result checker
+        run: python3 -I tools/ci/test-check-test-results.py
+
+      - name: Self-test the Sprite bwrap wrapper
+        run: python3 tools/ci/test-bwrap-wrap.py
+
+      - name: Self-test the Sprite source-tree lease
+        run: python3 -I tools/ci/test-sprite-lease.py
+
+      - name: Self-test release tag and draft transaction gates
+        run: python3 -I tools/ci/test-release-transaction.py
+
+      - name: Restore the GNOME SDK
+        id: sdk-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .superpowers/flatpak-state/flatpak
+          key: flatpak-sdk-${{ runner.os }}-gnome51-${{ hashFiles('build-aux/org.gnome.Calendar.json') }}
+          restore-keys: flatpak-sdk-${{ runner.os }}-gnome51-
+
+      - name: Restore the dependency build cache
+        id: builder-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .superpowers/flatpak-builder
+          key: flatpak-builder-deps-${{ hashFiles('build-aux/org.gnome.Calendar.json') }}
+          restore-keys: flatpak-builder-deps-
+
+      - name: Build the dependencies (everything before gnome-calendar)
+        run: |
+          CALENDAR_BUILD_DEPS_ONLY=1 bash ./build.sh --stop-at=gnome-calendar
+
+      - name: Development tests
+        id: dev
+        run: |
+          status=0
+          sh tools/ci/run-dev-sdk-tests.sh || status=$?
+          echo "meson exit status: $status"
+          cp .superpowers/build-sdk-dev/meson-logs/testlog.json dev-testlog.json
+          python3 tools/ci/check-test-results.py dev-testlog.json | tee dev-summary.txt
+
+      - name: Release tests (assertions enabled)
+        id: release
+        if: ${{ !cancelled() && steps.dev.conclusion != 'skipped' }}
+        run: |
+          status=0
+          sh tools/run-release-sdk-tests.sh || status=$?
+          echo "meson exit status: $status"
+          cp .superpowers/build-sdk-release/meson-logs/testlog.json release-testlog.json
+          python3 tools/ci/check-test-results.py release-testlog.json | tee release-summary.txt
+
+      - name: Private drop-in identity (org.gnome.Calendar) builds and checks
+        id: private
+        if: ${{ !cancelled() && steps.dev.conclusion != 'skipped' }}
+        run: sh tools/ci/run-private-sdk-checks.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## SDK tests"
+            echo "- GNOME SDK cache hit: \`${{ steps.sdk-cache.outputs.cache-hit || 'miss' }}\`"
+            echo "- dependency build cache hit: \`${{ steps.builder-cache.outputs.cache-hit || 'miss' }}\`"
+            for f in dev-summary.txt release-summary.txt; do
+              if [ -f "$f" ]; then echo "### $f"; echo '```'; cat "$f"; echo '```'; fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: testlogs
+          path: |
+            dev-testlog.json
+            release-testlog.json
+            .superpowers/build-sdk-dev/meson-logs/testlog.txt
+            .superpowers/build-sdk-release/meson-logs/testlog.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # event-popover aborts under the SDK's Broadway backend (and under X11) on GTK
+  # 4.24: a popover shares its parent's frame clock and both surfaces report the
+  # same frame as submitted, which GTK warns about and the test makes fatal. The
+  # Wayland backend reports frames per surface callback, so the whole binary runs
+  # here natively, on Fedora 45's GTK, under a headless weston, warnings fatal.
+  # It keeps its own known-failure and skip lists (both empty), so a failure here
+  # fails the job while the SDK job still lists event-popover.
+  wayland-popover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Same pinned digest as the sdk-tests job. No --privileged: headless weston,
+    # headless mutter and dbus-run-session need no extra capabilities.
+    container:
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+    steps:
+      - name: Install native GNOME development libraries
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc meson ninja-build pkgconf-pkg-config git gettext appstream \
+            blueprint-compiler glib2-devel gtk4-devel libadwaita-devel \
+            gsettings-desktop-schemas-devel evolution-data-server-devel \
+            libical-devel libsoup3-devel json-glib-devel webkitgtk6.0-devel \
+            sqlite-devel libsecret-devel fribidi-devel libgweather4-devel \
+            geoclue2-devel dbus-daemon glibc-langpack-en mesa-dri-drivers \
+            weston mutter python3 tzdata
+          # Same as the SDK job and the development container.
+          ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+          rpm -q gtk4 libadwaita glib2 weston mutter
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Self-test the TAP case checker
+        run: python3 -I tools/ci/test-check-tap-cases.py
+
+      - name: Build the event-popover test
+        run: |
+          meson setup .superpowers/build-wayland -Dprofile=development --prefix=/usr
+          ninja -C .superpowers/build-wayland tests/test-event-popover data/gschemas.compiled
+
+      - name: Run event-popover under headless Wayland
+        run: |
+          export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+          export GDK_BACKEND=wayland WAYLAND_DISPLAY=wayland-ci GTK_A11Y=none NO_AT_BRIDGE=1
+          export ADW_DISABLE_PORTAL=1 GDK_DEBUG=no-portals WEBKIT_DISABLE_DMABUF_RENDERER=1
+          state=$(mktemp -d /tmp/calendar-wayland-XXXXXX)
+          mkdir -m 700 "$state/runtime" "$state/data" "$state/config" "$state/cache" "$state/state"
+          export XDG_RUNTIME_DIR="$state/runtime" XDG_DATA_HOME="$state/data" XDG_CONFIG_HOME="$state/config"
+          export XDG_CACHE_HOME="$state/cache" XDG_STATE_HOME="$state/state"
+          export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$state/no-system-bus"
+          unset DISPLAY XAUTHORITY AT_SPI_BUS_ADDRESS SESSION_MANAGER
+          # Popup placement is the compositor's (#62): run under weston and under
+          # mutter (GNOME), and gate each run.
+          verdict=0
+          : > wayland-summary.txt
+          for compositor in weston mutter; do
+            # A log left by the previous compositor must never stand in for this one.
+            rm -f .superpowers/build-wayland/meson-logs/testlog.json .superpowers/build-wayland/meson-logs/testlog.txt
+            status=0
+            dbus-run-session -- sh tools/ci/run-wayland-tests.sh "$compositor" .superpowers/build-wayland event-popover || status=$?
+            echo "$compositor meson exit status: $status"
+            echo "### $compositor" >> wayland-summary.txt
+            if [ ! -f .superpowers/build-wayland/meson-logs/testlog.json ]; then
+              echo "$compositor: no test log (the compositor or meson did not run)" | tee -a wayland-summary.txt
+              verdict=1
+              continue
+            fi
+            cp .superpowers/build-wayland/meson-logs/testlog.json "wayland-testlog-$compositor.json"
+            cp .superpowers/build-wayland/meson-logs/testlog.txt "wayland-testlog-$compositor.txt"
+            python3 tools/ci/check-test-results.py --min-tests 1 \
+              --skips tools/ci/wayland-expected-skips.txt \
+              "wayland-testlog-$compositor.json" tools/ci/wayland-known-failures.txt | tee -a wayland-summary.txt || verdict=1
+            # The binary's exit code hides per-case skips: judge its TAP cases too.
+            python3 -I tools/ci/check-tap-cases.py --test event-popover --min-cases 53 \
+              "wayland-testlog-$compositor.json" | tee -a wayland-summary.txt || verdict=1
+            # wayland-known-failures.txt is empty, so any failing test or a
+            # compositor that would not start fails the step.
+            if [ "$status" -ne 0 ]; then
+              echo "$compositor: run-wayland-tests.sh exited $status" | tee -a wayland-summary.txt
+              verdict=1
+            fi
+          done
+          exit "$verdict"
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f wayland-summary.txt ]; then
+            { echo "## Wayland event-popover"; echo '```'; cat wayland-summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Keep the test log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wayland-testlog
+          path: |
+            wayland-testlog-*.json
+            wayland-testlog-*.txt
+          if-no-files-found: ignore
+          retention-days: 14

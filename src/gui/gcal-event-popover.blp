@@ -1,0 +1,338 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GcalEventPopover: Popover {
+  default-widget: action_button;
+  position: top;
+  width-request: 250;
+
+  styles [
+    "event-popover",
+  ]
+
+  child: Adw.Clamp clamp {
+    maximum-size: 400;
+    tightening-threshold: bind clamp.maximum-size;
+
+    child: Box {
+      orientation: vertical;
+
+      Box {
+        spacing: 18;
+        margin-top: 18;
+        margin-bottom: 12;
+        margin-start: 18;
+        margin-end: 18;
+
+        Box {
+          hexpand: true;
+          orientation: vertical;
+          spacing: 6;
+
+          Label summary_label {
+            selectable: true;
+            wrap: true;
+            wrap-mode: word_char;
+            xalign: 0.0;
+            lines: 6;
+            ellipsize: end;
+
+            styles [
+              "title-4",
+            ]
+          }
+
+          Label date_time_label {
+            xalign: 0.0;
+            wrap: true;
+            wrap-mode: word_char;
+
+            styles [
+              "dimmed",
+            ]
+          }
+        }
+
+        Box {
+          spacing: 6;
+
+          Image read_only_icon {
+            tooltip-markup: _(
+              "<b>This event is part of a read-only calendar</b>\n    You cannot delete or change this event."
+            );
+            icon-name: "changes-prevent-symbolic";
+            pixel-size: 18;
+            valign: start;
+            halign: end;
+            margin-top: 8;
+            margin-bottom: 8;
+
+            styles [
+              "dimmed",
+            ]
+          }
+
+          Button ics_export_button {
+            valign: start;
+            halign: end;
+            icon-name: "share-symbolic";
+            tooltip-text: _("Export Event");
+
+            styles [
+              "circular",
+            ]
+
+            clicked => $on_ics_export_button_clicked_cb(template) not-swapped;
+          }
+
+          Button action_button {
+            can-focus: true;
+            valign: start;
+            halign: end;
+
+            styles [
+              "circular",
+            ]
+
+            clicked => $on_action_button_clicked_cb(template) not-swapped;
+          }
+        }
+      }
+
+      Box meetings_box {
+        orientation: vertical;
+        visible: false;
+
+        Separator {}
+
+        ListBox meetings_listbox {
+          selection-mode: none;
+          margin-top: 12;
+          margin-bottom: 12;
+          margin-start: 18;
+          margin-end: 18;
+
+          styles [
+            "calendar-list",
+          ]
+        }
+      }
+
+      Box location_box {
+        orientation: vertical;
+
+        Separator {}
+
+        Box {
+          margin-top: 12;
+          margin-bottom: 12;
+          margin-start: 18;
+          margin-end: 18;
+          spacing: 12;
+
+          Box {
+            orientation: vertical;
+
+            Label {
+              halign: start;
+              label: _("Location");
+
+              styles [
+                "heading",
+              ]
+            }
+
+            Label location_label {
+              halign: start;
+              selectable: true;
+              ellipsize: end;
+            }
+          }
+
+          Button {
+            halign: end;
+            hexpand: true;
+            valign: center;
+            tooltip-text: _("Open Location");
+            icon-name: "map-symbolic";
+
+            styles [
+              "circular",
+            ]
+
+            clicked => $on_map_button_clicked_cb(template) not-swapped;
+          }
+        }
+      }
+
+      Box invitees_box {
+        orientation: vertical;
+        visible: false;
+
+        Separator {}
+
+        Box {
+          orientation: vertical;
+          spacing: 6;
+          margin-top: 12;
+          margin-bottom: 12;
+          margin-start: 18;
+          margin-end: 18;
+
+          Label invitees_heading_label {
+            xalign: 0.0;
+            wrap: true;
+            wrap-mode: word_char;
+
+            styles [
+              "caption-heading",
+              "dimmed",
+            ]
+          }
+
+          ScrolledWindow invitees_scrolled_window {
+            hscrollbar-policy: never;
+            propagate-natural-height: true;
+            max-content-height: 180;
+
+            child: Box invitees_list {
+              orientation: vertical;
+              spacing: 6;
+              accessible-role: list;
+              focusable: true;
+
+              styles [
+                "invitees-list",
+              ]
+
+              accessibility {
+                label: _("Invitees");
+              }
+            };
+          }
+
+          Button show_all_button {
+            halign: start;
+            visible: false;
+
+            styles [
+              "flat",
+            ]
+
+            clicked => $on_show_all_button_clicked_cb(template) not-swapped;
+          }
+        }
+      }
+
+      Separator {}
+
+      Label placeholder_label {
+        vexpand: true;
+        label: _("No event notes");
+        margin-top: 12;
+        margin-bottom: 12;
+        use-markup: true;
+
+        styles [
+          "dimmed",
+          "no-events",
+        ]
+      }
+
+      Label notes_heading_label {
+        label: _("Notes");
+        xalign: 0.0;
+        margin-top: 12;
+        margin-start: 18;
+        margin-end: 18;
+
+        styles [
+          "caption-heading",
+          "dimmed",
+        ]
+      }
+
+      /* Capped so that the whole popover stays within about 640 px with a
+       * long invitee list, Join and the reply row. */
+      ScrolledWindow description_scrolled_window {
+        hscrollbar-policy: never;
+        propagate-natural-height: true;
+        propagate-natural-width: true;
+        max-content-height: 120;
+
+        child: Label description_label {
+          use-markup: true;
+          selectable: true;
+          halign: fill;
+          xalign: 0.0;
+          wrap: true;
+          wrap-mode: word_char;
+          margin-top: 6;
+          margin-bottom: 18;
+          margin-start: 18;
+          margin-end: 18;
+        };
+      }
+
+      Box reply_box {
+        orientation: vertical;
+        visible: false;
+
+        Separator {}
+
+        Box {
+          orientation: vertical;
+          spacing: 6;
+          margin-top: 12;
+          margin-bottom: 18;
+          margin-start: 18;
+          margin-end: 18;
+
+          Label reply_heading_label {
+            label: _("Your Reply");
+            xalign: 0.0;
+
+            styles [
+              "caption-heading",
+              "dimmed",
+            ]
+          }
+
+          Box reply_group {
+            homogeneous: true;
+            accessible-role: group;
+
+            accessibility {
+              labelled-by: reply_heading_label;
+            }
+
+            styles [
+              "linked",
+              "reply-group",
+            ]
+
+            ToggleButton accept_button {
+              label: _("Accept");
+              hexpand: true;
+              clicked => $on_reply_button_clicked_cb(template) not-swapped;
+            }
+
+            ToggleButton maybe_button {
+              label: _("Maybe");
+              hexpand: true;
+              group: accept_button;
+              clicked => $on_reply_button_clicked_cb(template) not-swapped;
+            }
+
+            ToggleButton decline_button {
+              label: _("Decline");
+              hexpand: true;
+              group: accept_button;
+              clicked => $on_reply_button_clicked_cb(template) not-swapped;
+            }
+          }
+        }
+      }
+    };
+  };
+}

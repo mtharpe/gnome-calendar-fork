@@ -1,0 +1,2 @@
+# Tests allowed to SKIP in the wayland-popover job (.github/workflows/tests.yml).
+# Empty: no skips are allowed there.

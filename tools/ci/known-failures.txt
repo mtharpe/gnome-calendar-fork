@@ -1,0 +1,19 @@
+# Tests allowed to fail in the CI test jobs (one meson test name per line).
+# Everything else must pass: a failure not listed here fails the job.
+# search-button was listed as timing-flaky until #44 made its test deterministic.
+#
+# Update this file when a known failure is fixed or a new one is accepted,
+# in the same change as the reason. Counts and causes: project memory note
+# "container-sdk-builds".
+#
+# Broadway/GDK frame-timing aborts in the headless SDK sandbox, and a
+# libadwaita fatal warning. event-popover runs and must pass in the
+# wayland-popover job instead (wayland-known-failures.txt does not list it).
+# date-time-chooser aborts intermittently on the same GDK frame-timing warning
+# (passed in Tests run 47457395561, aborted in dev in 47460602147).
+attendee-summary-row
+event-popover
+date-time-chooser
+week-view-scroll
+# Refuses to run inside the Flatpak sandbox:
+calendar-package

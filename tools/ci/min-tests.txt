@@ -1,0 +1,5 @@
+# Minimum number of tests each profile must run (tools/ci/check-test-results.py).
+# Both profiles ran 74 on 2026-12-05 (#65); 75 with search-provider-path (#73). Raise it when tests are added; fewer results
+# means a test vanished from the build, which must not pass. Used by CI and by the
+# test step of ./build.sh.
+75

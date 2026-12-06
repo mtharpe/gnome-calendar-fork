@@ -1,0 +1,7 @@
+# Tests allowed to fail in the wayland-popover job (.github/workflows/tests.yml),
+# one meson test name per line, read by tools/ci/check-test-results.py. Empty:
+# every test that job runs must pass. Unlike known-failures.txt (the SDK job,
+# Broadway), event-popover is not listed here, because it runs and passes there.
+# The job also fails whenever run-wayland-tests.sh exits non-zero (a test failed
+# or the compositor did not start), so an entry here does not make that job pass:
+# remove that check in the workflow first if a known failure is ever needed.

@@ -1,0 +1,27 @@
+calendar_incs += include_directories('.', 'providers')
+sources += files(
+  'gcal-conference-types.c',
+  'gcal-conference-series-split.c',
+  'gcal-conference-web-sessions.c',
+  'gcal-conference-web-flow.c',
+  'gcal-conference-accounts.c',
+  'gcal-conference-store.c',
+  'gcal-conference-credentials.c',
+  'gcal-conference-event.c',
+  'gcal-conference-http.c',
+  'gcal-conference-workstation.c',
+  'gcal-conference-calendar-payload.c',
+  'gcal-conference-calendar-service.c',
+  'gcal-conference-auth-http.c',
+  'providers/gcal-conference-zoom.c',
+  'providers/gcal-conference-zoom-web.c',
+  'providers/gcal-conference-meet.c',
+  'providers/gcal-conference-teams.c',
+  'gcal-conference-provider.c',
+  'gcal-conference-provider-registry.c',
+  'gcal-conference-oauth.c',
+  'gcal-conference-operation.c',
+  'gcal-conference-manager.c',
+)
+built_sources += gnome.compile_resources('conference-web-resources', 'conference-web.gresource.xml',
+  source_dir: meson.current_source_dir(), c_name: 'gcal_conference_web')

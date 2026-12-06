@@ -1,0 +1,691 @@
+/* gcal-week-view.c
+ *
+ * Copyright (C) 2015 - Erick Pérez Castellanos
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#define G_LOG_DOMAIN "GcalWeekView"
+
+#include "gcal-debug.h"
+#include "gcal-enums.h"
+#include "gcal-event-widget.h"
+#include "gcal-timeline-subscriber.h"
+#include "gcal-utils.h"
+#include "gcal-view-private.h"
+#include "gcal-week-header.h"
+#include "gcal-week-hour-bar.h"
+#include "gcal-week-grid.h"
+#include "gcal-week-view.h"
+
+#include <adwaita.h>
+#include <glib/gi18n.h>
+
+#include <math.h>
+
+struct _GcalWeekView
+{
+  GtkBox              parent;
+
+  GtkWidget          *content;
+  GtkWidget          *header;
+  GcalWeekHourBar    *hours_bar;
+  GtkWidget          *scrolled_window;
+  GtkWidget          *week_grid;
+
+  /* property */
+  GDateTime          *date;
+
+  /* Set by a position request (startup, week change, today) until applied */
+  gboolean            position_pending;
+  /* Whether any position was applied yet: the first show of another week starts at 08:00 */
+  gboolean            positioned;
+
+  gint                clicked_cell;
+
+  gdouble             gesture_zoom_center;
+
+  gboolean            pointer_position_valid;
+  gdouble             pointer_position_y;
+
+  gdouble             initial_zoom_level;
+  gdouble             zoom_level;
+};
+
+static void          gcal_view_interface_init                    (GcalViewInterface  *iface);
+
+static void          gcal_timeline_subscriber_interface_init     (GcalTimelineSubscriberInterface *iface);
+
+enum
+{
+  PROP_0,
+  PROP_DATE,
+  PROP_TIME_DIRECTION,
+  NUM_PROPS
+};
+
+
+G_DEFINE_TYPE_WITH_CODE (GcalWeekView, gcal_week_view, GTK_TYPE_BOX,
+                         G_IMPLEMENT_INTERFACE (GCAL_TYPE_VIEW, gcal_view_interface_init)
+                         G_IMPLEMENT_INTERFACE (GCAL_TYPE_TIMELINE_SUBSCRIBER,
+                                                gcal_timeline_subscriber_interface_init));
+
+/* 60px * 1 * 48 rows + 1px * 47 lines = 2927px */
+#define HEIGHT_DEFAULT 2927
+
+#define MIN_ZOOM_LEVEL 0.334
+#define MAX_ZOOM_LEVEL 3.0
+
+/* Auxiliary methods */
+static gboolean
+week_contains_today (GcalWeekView *self,
+                     GDateTime    *now)
+{
+  g_autoptr(GDateTime) week_start = NULL;
+  g_autoptr(GDateTime) week_end = NULL;
+
+  week_start = gcal_date_time_get_start_of_week (self->date);
+  week_end = gcal_date_time_get_end_of_week (self->date);
+
+  return gcal_date_time_compare_date (now, week_start) >= 0 && gcal_date_time_compare_date (now, week_end) < 0;
+}
+
+/*
+ * Applies a pending position request once the grid has a real allocation:
+ * mapped, with a page size and content height. Until then the adjustment
+ * means "no position yet", so this waits for the next map or adjustment
+ * change instead of a timer.
+ */
+static void
+maybe_apply_grid_position (GcalWeekView *self)
+{
+  g_autoptr(GDateTime) now = NULL;
+  GtkAdjustment *vadjustment;
+  gdouble minutes, page, upper;
+
+  GCAL_ENTRY;
+
+  if (!self->position_pending || !gtk_widget_get_mapped (self->scrolled_window))
+    GCAL_RETURN ();
+
+  vadjustment = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scrolled_window));
+  page = gtk_adjustment_get_page_size (vadjustment);
+  upper = gtk_adjustment_get_upper (vadjustment);
+
+  if (page <= 0 || upper <= 0)
+    GCAL_RETURN ();
+
+  /* Clear first: setting the value below may emit adjustment changes */
+  self->position_pending = FALSE;
+
+  now = g_date_time_new_now_local ();
+
+  if (week_contains_today (self, now))
+    {
+      /* Centre the current time */
+      minutes = g_date_time_get_hour (now) * 60 + g_date_time_get_minute (now);
+      gtk_adjustment_set_value (vadjustment, upper / GCAL_MINUTES_PER_DAY * minutes - (page / 2.0));
+    }
+  else if (!self->positioned)
+    {
+      /* Show the working day, starting at 08:00 */
+      gtk_adjustment_set_value (vadjustment, upper / GCAL_MINUTES_PER_DAY * 8 * 60);
+    }
+
+  self->positioned = TRUE;
+
+  GCAL_EXIT;
+}
+
+static void
+request_grid_position (GcalWeekView *self)
+{
+  self->position_pending = TRUE;
+  maybe_apply_grid_position (self);
+}
+
+static void
+on_scrolled_window_map_cb (GtkWidget    *scrolled_window,
+                           GcalWeekView *self)
+{
+  maybe_apply_grid_position (self);
+}
+
+static void
+on_vadjustment_changed_cb (GtkAdjustment *vadjustment,
+                           GcalWeekView  *self)
+{
+  maybe_apply_grid_position (self);
+}
+
+static void
+begin_zoom (GcalWeekView *self,
+            gdouble       view_center_y)
+{
+  GtkAdjustment *vadjustment;
+  gdouble center, height;
+
+  vadjustment = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scrolled_window));
+
+  center = gtk_adjustment_get_value (vadjustment) + view_center_y - gtk_adjustment_get_lower (vadjustment);
+  height = gtk_adjustment_get_upper (vadjustment) - gtk_adjustment_get_lower (vadjustment);
+
+  self->gesture_zoom_center = height != 0.f ? center / height : 1.0;
+
+  self->initial_zoom_level = self->zoom_level;
+}
+
+static void
+apply_zoom (GcalWeekView *self,
+            gdouble       view_center_y,
+            gdouble       scale)
+{
+  GtkAdjustment *vadjustment;
+  gdouble height;
+
+  self->zoom_level = CLAMP (self->initial_zoom_level + (scale - 1.0),
+                            MIN_ZOOM_LEVEL,
+                            MAX_ZOOM_LEVEL);
+
+  vadjustment = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scrolled_window));
+
+  height = HEIGHT_DEFAULT * self->zoom_level;
+
+  gtk_widget_set_size_request (self->content, -1, height);
+  gtk_adjustment_set_lower (vadjustment, 0);
+  gtk_adjustment_set_upper (vadjustment, height);
+  gtk_adjustment_set_value (vadjustment, (self->gesture_zoom_center * height) - view_center_y);
+}
+
+static void
+save_zoom_level (GcalWeekView *self)
+{
+  GcalContext *context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
+  GSettings *settings = gcal_context_get_settings (context);
+
+  g_settings_set_double (settings, "week-view-zoom-level", self->zoom_level);
+}
+
+static void
+restore_zoom_level (GcalWeekView *self)
+{
+  GcalContext *context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
+  GSettings *settings = gcal_context_get_settings (context);
+
+  self->zoom_level = CLAMP (g_settings_get_double (settings, "week-view-zoom-level"),
+                            MIN_ZOOM_LEVEL,
+                            MAX_ZOOM_LEVEL);
+
+  /*
+   * Only the content height: the adjustment isn't allocated yet, and the
+   * first position comes from the pending position request.
+   */
+  gtk_widget_set_size_request (self->content, -1, HEIGHT_DEFAULT * self->zoom_level);
+}
+
+
+/* Callbacks */
+static gchar*
+get_header_state_tooltip (GcalWeekView *self,
+                          gboolean      expanded)
+{
+  if (expanded)
+    return g_strdup (_("Hide Additional Events"));
+  else
+    return g_strdup (_("Show Additional Events"));
+}
+
+static void
+on_event_activated (GcalWeekView *self,
+                    GtkWidget    *widget)
+{
+  gcal_view_event_activated (GCAL_VIEW (self), GCAL_EVENT_WIDGET (widget));
+}
+
+static void
+on_motion_controller_enter_cb (GtkEventControllerMotion *controller,
+                               gdouble                   x,
+                               gdouble                   y,
+                               GcalWeekView             *self)
+{
+  self->pointer_position_valid = TRUE;
+  self->pointer_position_y = y;
+}
+
+static void
+on_motion_controller_motion_cb (GtkEventControllerMotion *controller,
+                                gdouble                   x,
+                                gdouble                   y,
+                                GcalWeekView             *self)
+{
+  self->pointer_position_valid = TRUE;
+  self->pointer_position_y = y;
+}
+
+static void
+on_motion_controller_leave_cb (GtkEventControllerMotion *controller,
+                               GcalWeekView             *self)
+{
+  self->pointer_position_valid = FALSE;
+}
+
+static void
+on_scroll_controller_scroll_begin_cb (GtkEventControllerScroll *controller,
+                                      GcalWeekView             *self)
+{
+  gdouble view_center_y;
+
+  if (self->pointer_position_valid)
+    view_center_y = self->pointer_position_y;
+  else
+    view_center_y = gtk_widget_get_height (self->scrolled_window) / 2.0;
+
+  begin_zoom (self, view_center_y);
+}
+
+static gboolean
+on_scroll_controller_scroll_cb (GtkEventControllerScroll *controller,
+                                gdouble                   dx,
+                                gdouble                   dy,
+                                GcalWeekView             *self)
+{
+  GdkEvent *event;
+  gboolean discrete;
+  gdouble view_center_y;
+  gdouble scale;
+
+  if (!(gtk_event_controller_get_current_event_state (GTK_EVENT_CONTROLLER (controller)) & GDK_CONTROL_MASK))
+    return FALSE;
+
+  event = gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (controller));
+
+  switch (gdk_scroll_event_get_direction (event))
+    {
+    case GDK_SCROLL_SMOOTH:
+      scale = -dy / 100.0 + 1.0;
+      discrete = FALSE;
+      break;
+
+    case GDK_SCROLL_UP:
+    case GDK_SCROLL_DOWN:
+      scale = -dy / 10.0 + 1.0;
+      discrete = TRUE;
+      break;
+
+    case GDK_SCROLL_LEFT:
+    case GDK_SCROLL_RIGHT:
+    default:
+      g_assert_not_reached ();
+    }
+
+  if (self->pointer_position_valid)
+    view_center_y = self->pointer_position_y;
+  else
+    view_center_y = gtk_widget_get_height (self->scrolled_window) / 2.0;
+
+  if (discrete)
+    begin_zoom (self, view_center_y);
+
+  apply_zoom (self, view_center_y, scale);
+
+  if (discrete)
+    save_zoom_level (self);
+
+  return TRUE;
+}
+
+static void
+on_scroll_controller_scroll_end_cb (GtkEventControllerScroll *controller,
+                                    GcalWeekView             *self)
+{
+  save_zoom_level (self);
+}
+
+static void
+on_zoom_gesture_scale_changed_cb (GtkGestureZoom *gesture,
+                                  gdouble         scale,
+                                  GcalWeekView   *self)
+{
+  gdouble view_center_x, view_center_y;
+
+  gtk_gesture_get_bounding_box_center (GTK_GESTURE (gesture), &view_center_x, &view_center_y);
+
+  apply_zoom (self, view_center_y, scale);
+}
+
+static void
+on_zoom_gesture_begin_cb (GtkGesture       *gesture,
+                          GdkEventSequence *sequence,
+                          GcalWeekView     *self)
+{
+  gdouble view_center_x, view_center_y;
+
+  gtk_gesture_get_bounding_box_center (gesture, &view_center_x, &view_center_y);
+
+  begin_zoom (self, view_center_y);
+}
+
+static void
+on_zoom_gesture_end_cb (GtkGesture       *gesture,
+                        GdkEventSequence *sequence,
+                        GcalWeekView     *self)
+{
+  save_zoom_level (self);
+}
+
+/* GcalView implementation */
+static GDateTime*
+gcal_week_view_get_date (GcalView *view)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+
+  return self->date;
+}
+
+static void
+gcal_week_view_set_date (GcalView  *view,
+                         GDateTime *date)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+  g_autoptr(GDateTime) now = NULL;
+  gboolean week_equal;
+  gboolean became_today;
+
+  GCAL_ENTRY;
+
+  now = g_date_time_new_now_local ();
+  week_equal = gcal_date_time_week_equal (self->date, date);
+  became_today = gcal_date_time_compare_date (date, now) == 0 && gcal_date_time_compare_date (self->date, now) != 0;
+
+  if (!g_set_date_time (&self->date, date))
+    GCAL_RETURN ();
+
+  /* Propagate the new date */
+  gcal_week_grid_set_date (GCAL_WEEK_GRID (self->week_grid), date);
+  gcal_week_header_set_date (GCAL_WEEK_HEADER (self->header), date);
+
+  /* Going to today within the shown week (e.g. "Today") also shows the current time */
+  if (became_today)
+    request_grid_position (self);
+
+  if (week_equal)
+    GCAL_RETURN ();
+
+  request_grid_position (self);
+
+  gcal_timeline_subscriber_range_changed (GCAL_TIMELINE_SUBSCRIBER (view));
+
+  GCAL_EXIT;
+}
+
+static GList*
+gcal_week_view_get_children_by_uuid (GcalView              *view,
+                                     GcalRecurrenceModType  mod,
+                                     const gchar           *uuid)
+{
+  GcalWeekView *self;
+  GList *grid, *header;
+
+  GCAL_ENTRY;
+
+  self = GCAL_WEEK_VIEW (view);
+  grid = gcal_week_grid_get_children_by_uuid (GCAL_WEEK_GRID (self->week_grid), mod, uuid);
+  header = gcal_week_header_get_children_by_uuid (GCAL_WEEK_HEADER (self->header), mod, uuid);
+
+  GCAL_RETURN (g_list_concat (grid, header));
+}
+
+static void
+gcal_week_view_clear_marks (GcalView *view)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+
+  gcal_week_header_clear_marks (GCAL_WEEK_HEADER (self->header));
+  gcal_week_grid_clear_marks (GCAL_WEEK_GRID (self->week_grid));
+}
+
+static GDateTime*
+gcal_week_view_get_next_date (GcalView *view)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+
+  g_assert (self->date != NULL);
+  return g_date_time_add_weeks (self->date, 1);
+}
+
+
+static GDateTime*
+gcal_week_view_get_previous_date (GcalView *view)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+
+  g_assert (self->date != NULL);
+  return g_date_time_add_weeks (self->date, -1);
+}
+
+static void
+gcal_week_view_zoom_in (GcalView *view)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+  gdouble view_center_y = gtk_widget_get_height (self->scrolled_window) / 2.0;
+
+  begin_zoom (self, view_center_y);
+  apply_zoom (self, view_center_y, 1.1);
+  save_zoom_level (self);
+}
+
+static void
+gcal_week_view_zoom_out (GcalView *view)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+  gdouble view_center_y = gtk_widget_get_height (self->scrolled_window) / 2.0;
+
+  begin_zoom (self, view_center_y);
+  apply_zoom (self, view_center_y, 0.9);
+  save_zoom_level (self);
+}
+
+static void
+gcal_week_view_first_weekday_changed (GcalView *view)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (view);
+
+  gcal_week_header_redraw (GCAL_WEEK_HEADER (self->header));
+  gcal_week_grid_redraw (GCAL_WEEK_GRID (self->week_grid));
+
+  gcal_timeline_subscriber_range_changed (GCAL_TIMELINE_SUBSCRIBER (self));
+}
+
+static void
+gcal_view_interface_init (GcalViewInterface *iface)
+{
+  iface->get_date = gcal_week_view_get_date;
+  iface->set_date = gcal_week_view_set_date;
+  iface->get_children_by_uuid = gcal_week_view_get_children_by_uuid;
+  iface->clear_marks = gcal_week_view_clear_marks;
+  iface->get_next_date = gcal_week_view_get_next_date;
+  iface->get_previous_date = gcal_week_view_get_previous_date;
+  iface->zoom_in = gcal_week_view_zoom_in;
+  iface->zoom_out = gcal_week_view_zoom_out;
+  iface->first_weekday_changed = gcal_week_view_first_weekday_changed;
+}
+
+
+/*
+ * GcalTimelineSubscriber iface
+ */
+
+static GcalRange*
+gcal_week_view_get_range (GcalTimelineSubscriber *subscriber)
+{
+  GcalWeekView *self = GCAL_WEEK_VIEW (subscriber);
+
+  return gcal_range_new_take (gcal_date_time_get_start_of_week (self->date),
+                              gcal_date_time_get_end_of_week (self->date),
+                              GCAL_RANGE_DEFAULT);
+}
+
+static void
+gcal_week_view_set_model (GcalTimelineSubscriber *subscriber,
+                          GListModel             *model)
+{
+  GcalWeekView *self;
+
+  GCAL_ENTRY;
+
+  self = GCAL_WEEK_VIEW (subscriber);
+
+  gcal_week_header_set_model (GCAL_WEEK_HEADER (self->header), model);
+  gcal_week_grid_set_model (GCAL_WEEK_GRID (self->week_grid), model);
+
+  GCAL_EXIT;
+}
+
+static void
+gcal_timeline_subscriber_interface_init (GcalTimelineSubscriberInterface *iface)
+{
+  iface->get_range = gcal_week_view_get_range;
+  iface->set_model = gcal_week_view_set_model;
+}
+
+
+/*
+ * GObject overrides
+ */
+
+static void
+gcal_week_view_finalize (GObject       *object)
+{
+  GcalWeekView *self;
+
+  self = GCAL_WEEK_VIEW (object);
+
+  g_clear_pointer (&self->date, g_date_time_unref);
+
+  /* Chain up to parent's finalize() method. */
+  G_OBJECT_CLASS (gcal_week_view_parent_class)->finalize (object);
+}
+
+static void
+gcal_week_view_set_property (GObject       *object,
+                             guint          property_id,
+                             const GValue  *value,
+                             GParamSpec    *pspec)
+{
+  switch (property_id)
+    {
+    case PROP_DATE:
+      gcal_view_set_date (GCAL_VIEW (object), g_value_get_boxed (value));
+      break;
+
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
+      break;
+    }
+}
+
+static void
+gcal_week_view_get_property (GObject       *object,
+                             guint          property_id,
+                             GValue        *value,
+                             GParamSpec    *pspec)
+{
+  GcalWeekView *self;
+
+  g_return_if_fail (GCAL_IS_WEEK_VIEW (object));
+  self = GCAL_WEEK_VIEW (object);
+
+  switch (property_id)
+    {
+    case PROP_DATE:
+      g_value_set_boxed (value, self->date);
+      break;
+
+    case PROP_TIME_DIRECTION:
+      g_value_set_enum (value, GTK_ORIENTATION_HORIZONTAL);
+      break;
+
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
+      break;
+    }
+}
+
+static void
+gcal_week_view_class_init (GcalWeekViewClass *klass)
+{
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
+
+  g_type_ensure (GCAL_TYPE_WEEK_GRID);
+  g_type_ensure (GCAL_TYPE_WEEK_HEADER);
+  g_type_ensure (GCAL_TYPE_WEEK_HOUR_BAR);
+
+  object_class->finalize = gcal_week_view_finalize;
+  object_class->set_property = gcal_week_view_set_property;
+  object_class->get_property = gcal_week_view_get_property;
+
+  g_object_class_override_property (object_class, PROP_DATE, "active-date");
+  g_object_class_override_property (object_class, PROP_TIME_DIRECTION, "time-direction");
+
+  gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/calendar/ui/views/gcal-week-view.ui");
+
+  gtk_widget_class_bind_template_child (widget_class, GcalWeekView, content);
+  gtk_widget_class_bind_template_child (widget_class, GcalWeekView, header);
+  gtk_widget_class_bind_template_child (widget_class, GcalWeekView, hours_bar);
+  gtk_widget_class_bind_template_child (widget_class, GcalWeekView, scrolled_window);
+  gtk_widget_class_bind_template_child (widget_class, GcalWeekView, week_grid);
+
+  gtk_widget_class_bind_template_callback (widget_class, get_header_state_tooltip);
+  gtk_widget_class_bind_template_callback (widget_class, on_event_activated);
+  gtk_widget_class_bind_template_callback (widget_class, on_motion_controller_enter_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_motion_controller_motion_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_motion_controller_leave_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_scroll_controller_scroll_begin_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_scroll_controller_scroll_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_scroll_controller_scroll_end_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_zoom_gesture_scale_changed_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_zoom_gesture_begin_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_zoom_gesture_end_cb);
+
+  gtk_widget_class_set_css_name (widget_class, "calendar-view");
+}
+
+static void
+gcal_week_view_init (GcalWeekView *self)
+{
+  gtk_widget_init_template (GTK_WIDGET (self));
+
+  self->zoom_level = 1.0;
+
+  gtk_widget_set_size_request (self->content, -1, HEIGHT_DEFAULT);
+
+  self->date = g_date_time_new_now_local ();
+
+  restore_zoom_level (self);
+
+  /* The first show is a position request */
+  self->position_pending = TRUE;
+  g_signal_connect_object (self->scrolled_window,
+                           "map",
+                           G_CALLBACK (on_scrolled_window_map_cb),
+                           self,
+                           G_CONNECT_AFTER);
+  g_signal_connect_object (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scrolled_window)),
+                           "changed",
+                           G_CALLBACK (on_vadjustment_changed_cb),
+                           self,
+                           0);
+}
+

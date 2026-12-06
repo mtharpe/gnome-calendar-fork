@@ -1,0 +1,409 @@
+# Build and publish Calendar bundles only through an owner-approved main dispatch.
+# Tags are created after same-run Tests/builds and a fresh pre-tag owner approval.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create, e.g. v0.1.0 (empty: build only)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark the release as a pre-release (hyphenated tags are always pre-releases)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CALENDAR_CI: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  on-main:
+    name: Require first dispatch from main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Enforce main and first-attempt policy
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          [[ "$EVENT" == workflow_dispatch ]] || { echo "Only workflow_dispatch is supported." >&2; exit 1; }
+          [[ "$REF" == refs/heads/main ]] || { echo "Release dispatch must run from refs/heads/main." >&2; exit 1; }
+          [[ "$ATTEMPT" == 1 ]] || { echo "Release workflow reruns are rejected; start a new dispatch." >&2; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.tag != ''
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+
+      - name: Preserve existing release/tag preflight semantics
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+        run: bash tools/ci/check-release-tag.sh
+
+      - name: Confirm dispatched commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          status=$(gh api "repos/$GH_REPO/compare/main...$SHA" --jq .status)
+          echo "main...$SHA: $status"
+          case "$status" in identical|behind) ;; *) echo "$SHA is not on main ($status)." >&2; exit 1 ;; esac
+
+  tests:
+    name: Tests
+    needs: on-main
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+
+  build:
+    name: Build ${{ matrix.profile }}
+    needs: on-main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Same pinned digest as tests.yml; bump them together (docs/development/custom-calendar.md).
+    container:
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+      options: --privileged
+    strategy:
+      fail-fast: true
+      matrix:
+        # Only published identities (#73). The private org.gnome.Calendar drop-in is
+        # never built here: build.sh refuses it under GitHub Actions; it is made on
+        # the Sprite (docs/development/app-ids.md).
+        profile: [public, development]
+    steps:
+      - name: Install Flatpak tooling
+        run: dnf install -y --setopt=install_weak_deps=False flatpak flatpak-builder elfutils git tar zstd xz python3 findutils
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore the GNOME SDK
+        id: sdk-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .superpowers/flatpak-state/flatpak
+          key: flatpak-sdk-${{ runner.os }}-gnome51-${{ hashFiles('build-aux/org.gnome.Calendar.json') }}
+          restore-keys: flatpak-sdk-${{ runner.os }}-gnome51-
+
+      - name: Restore the build cache
+        id: builder-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .superpowers/flatpak-builder
+          key: flatpak-builder-${{ matrix.profile }}-${{ hashFiles('build-aux/org.gnome.Calendar.json', 'tools/release-manifest.py') }}
+          restore-keys: |
+            flatpak-builder-${{ matrix.profile }}-
+            flatpak-builder-deps-
+
+      - name: Build the bundle
+        run: |
+          mkdir -p out
+          CALENDAR_PROFILE="${{ matrix.profile }}" CALENDAR_RELEASE_DIR="$PWD/out" \
+            bash ./build.sh --disable-tests
+          ls -la out out/gnome-calendar-custom
+
+      - name: Name the assets
+        run: |
+          mkdir -p assets
+          p="${{ matrix.profile }}"
+          cp out/calendar.flatpak "assets/calendar-$p.flatpak"
+          cp out/gnome-calendar-custom.tar.xz "assets/gnome-calendar-custom-$p.tar.xz"
+          (cd assets && sha256sum -- * > "SHA256SUMS-$p.txt")
+          ls -la assets
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Build ${{ matrix.profile }}"
+            echo "- GNOME SDK cache hit: \`${{ steps.sdk-cache.outputs.cache-hit || 'miss' }}\`"
+            echo "- build cache hit: \`${{ steps.builder-cache.outputs.cache-hit || 'miss' }}\`"
+            if [ -d assets ]; then echo '```'; cat assets/SHA256SUMS-*.txt; echo '```'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bundle-${{ matrix.profile }}
+          path: assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+  pre-tag-challenge:
+    name: Prepare pre-tag owner assertion
+    if: inputs.tag != ''
+    needs: [on-main, tests, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      nonce: ${{ steps.challenge.outputs.nonce }}
+      ruleset_updated_at: ${{ steps.challenge.outputs.ruleset_updated_at }}
+      issued_at: ${{ steps.challenge.outputs.issued_at }}
+      expires_at: ${{ steps.challenge.outputs.expires_at }}
+      preflight_release_absent: ${{ steps.challenge.outputs.preflight_release_absent }}
+      preflight_tag_state: ${{ steps.challenge.outputs.preflight_tag_state }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+      - id: challenge
+        name: Create run-bound owner approval challenge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          STAGE: pre-tag
+          RELEASE_TAG_RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+        run: python3 tools/ci/owner_assertion.py --phase prepare
+
+  pre-tag-approval-wait:
+    name: Wait for signed pre-tag owner approval
+    if: inputs.tag != '' && github.run_attempt == 1
+    needs: [pre-tag-challenge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    outputs:
+      accepted_commit_sha: ${{ steps.wait.outputs.accepted_commit_sha }}
+      claim_sha256: ${{ steps.wait.outputs.claim_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+      - id: wait
+        name: Poll the exact owner assertion ref until expiry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          STAGE: pre-tag
+          RELEASE_TAG_RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+          APPROVAL_NONCE: ${{ needs.pre-tag-challenge.outputs.nonce }}
+          APPROVAL_ISSUED_AT: ${{ needs.pre-tag-challenge.outputs.issued_at }}
+          APPROVAL_EXPIRES_AT: ${{ needs.pre-tag-challenge.outputs.expires_at }}
+          APPROVAL_RULESET_UPDATED_AT: ${{ needs.pre-tag-challenge.outputs.ruleset_updated_at }}
+          PREFLIGHT_RELEASE_ABSENT: ${{ needs.pre-tag-challenge.outputs.preflight_release_absent }}
+          PREFLIGHT_TAG_STATE: ${{ needs.pre-tag-challenge.outputs.preflight_tag_state }}
+        run: python3 tools/ci/owner_assertion.py --phase wait
+
+  create-tag-and-stage-draft:
+    name: Owner-approved tag and draft staging
+    if: inputs.tag != '' && github.run_attempt == 1
+    needs: [pre-tag-challenge, pre-tag-approval-wait, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.stage.outputs.release_id }}
+      asset_manifest_sha256: ${{ steps.stage.outputs.asset_manifest_sha256 }}
+      draft_verification_sha256: ${{ steps.stage.outputs.draft_verification_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: bundle-*
+          path: assets
+          merge-multiple: true
+      - name: Verify owner assertion and create or preserve the exact ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          RELEASE_TAG_RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+          APPROVAL_NONCE: ${{ needs.pre-tag-challenge.outputs.nonce }}
+          APPROVAL_ISSUED_AT: ${{ needs.pre-tag-challenge.outputs.issued_at }}
+          APPROVAL_EXPIRES_AT: ${{ needs.pre-tag-challenge.outputs.expires_at }}
+          APPROVAL_RULESET_UPDATED_AT: ${{ needs.pre-tag-challenge.outputs.ruleset_updated_at }}
+          PREFLIGHT_RELEASE_ABSENT: ${{ needs.pre-tag-challenge.outputs.preflight_release_absent }}
+          PREFLIGHT_TAG_STATE: ${{ needs.pre-tag-challenge.outputs.preflight_tag_state }}
+          ACCEPTED_ASSERTION_COMMIT_SHA: ${{ needs.pre-tag-approval-wait.outputs.accepted_commit_sha }}
+          ACCEPTED_ASSERTION_CLAIM_SHA256: ${{ needs.pre-tag-approval-wait.outputs.claim_sha256 }}
+          RELEASE_ASSET_DIR: assets
+        run: python3 tools/ci/release_transaction.py --phase create-tag
+
+      - id: stage
+        name: Create and verify draft by release ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          RELEASE_TAG_RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+          APPROVAL_NONCE: ${{ needs.pre-tag-challenge.outputs.nonce }}
+          APPROVAL_ISSUED_AT: ${{ needs.pre-tag-challenge.outputs.issued_at }}
+          APPROVAL_EXPIRES_AT: ${{ needs.pre-tag-challenge.outputs.expires_at }}
+          APPROVAL_RULESET_UPDATED_AT: ${{ needs.pre-tag-challenge.outputs.ruleset_updated_at }}
+          PREFLIGHT_RELEASE_ABSENT: ${{ needs.pre-tag-challenge.outputs.preflight_release_absent }}
+          PREFLIGHT_TAG_STATE: ${{ needs.pre-tag-challenge.outputs.preflight_tag_state }}
+          ACCEPTED_ASSERTION_COMMIT_SHA: ${{ needs.pre-tag-approval-wait.outputs.accepted_commit_sha }}
+          ACCEPTED_ASSERTION_CLAIM_SHA256: ${{ needs.pre-tag-approval-wait.outputs.claim_sha256 }}
+          DRAFT_VERIFICATION_PATH: draft-verification.json
+          PRERELEASE_INPUT: ${{ inputs.prerelease }}
+          RELEASE_NOTES: >-
+            Installable Calendar bundles built by GitHub Actions from ${{ github.sha }}.
+            Per profile: calendar-<profile>.flatpak and gnome-calendar-custom-<profile>.tar.xz.
+            SHA256SUMS-<profile>.txt lists checksums. Install by hand; public installs
+            io.github.mtharpe.gnome_calendar next to GNOME Calendar, development installs
+            io.github.mtharpe.gnome_calendar.Devel.
+        run: python3 tools/ci/release_transaction.py --phase stage-draft
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: draft-verification
+          path: draft-verification.json
+          if-no-files-found: error
+          retention-days: 14
+
+  final-publish-challenge:
+    name: Prepare final-publish owner assertion
+    if: inputs.tag != '' && github.run_attempt == 1
+    needs: [create-tag-and-stage-draft]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      nonce: ${{ steps.challenge.outputs.nonce }}
+      ruleset_updated_at: ${{ steps.challenge.outputs.ruleset_updated_at }}
+      asset_manifest_sha256: ${{ steps.challenge.outputs.asset_manifest_sha256 }}
+      draft_release_id: ${{ steps.challenge.outputs.draft_release_id }}
+      draft_verification_sha256: ${{ steps.challenge.outputs.draft_verification_sha256 }}
+      issued_at: ${{ steps.challenge.outputs.issued_at }}
+      expires_at: ${{ steps.challenge.outputs.expires_at }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: bundle-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: draft-verification
+          path: draft-verification
+      - id: challenge
+        name: Bind final approval to draft and asset digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          STAGE: final-publish
+          DRAFT_RELEASE_ID: ${{ needs.create-tag-and-stage-draft.outputs.release_id }}
+          DRAFT_VERIFICATION_PATH: draft-verification/draft-verification.json
+          DRAFT_VERIFICATION_SHA256: ${{ needs.create-tag-and-stage-draft.outputs.draft_verification_sha256 }}
+          RELEASE_TAG_RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+          RELEASE_ASSET_DIR: assets
+        run: python3 tools/ci/owner_assertion.py --phase prepare
+
+  final-publish-approval-wait:
+    name: Wait for signed final-publish owner approval
+    if: inputs.tag != '' && github.run_attempt == 1
+    needs: [final-publish-challenge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    outputs:
+      accepted_commit_sha: ${{ steps.wait.outputs.accepted_commit_sha }}
+      claim_sha256: ${{ steps.wait.outputs.claim_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+      - id: wait
+        name: Poll the exact owner assertion ref until expiry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          STAGE: final-publish
+          RELEASE_TAG_RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+          APPROVAL_NONCE: ${{ needs.final-publish-challenge.outputs.nonce }}
+          APPROVAL_ISSUED_AT: ${{ needs.final-publish-challenge.outputs.issued_at }}
+          APPROVAL_EXPIRES_AT: ${{ needs.final-publish-challenge.outputs.expires_at }}
+          APPROVAL_RULESET_UPDATED_AT: ${{ needs.final-publish-challenge.outputs.ruleset_updated_at }}
+          DRAFT_RELEASE_ID: ${{ needs.final-publish-challenge.outputs.draft_release_id }}
+          ASSET_MANIFEST_SHA256: ${{ needs.final-publish-challenge.outputs.asset_manifest_sha256 }}
+        run: python3 tools/ci/owner_assertion.py --phase wait
+
+  publish:
+    name: Owner-approved final publication
+    if: inputs.tag != '' && github.run_attempt == 1
+    needs: [final-publish-challenge, final-publish-approval-wait]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: bundle-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: draft-verification
+          path: draft-verification
+      - name: Verify fresh owner assertion and publish exact draft by ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          RELEASE_TAG_RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+          APPROVAL_NONCE: ${{ needs.final-publish-challenge.outputs.nonce }}
+          APPROVAL_ISSUED_AT: ${{ needs.final-publish-challenge.outputs.issued_at }}
+          APPROVAL_EXPIRES_AT: ${{ needs.final-publish-challenge.outputs.expires_at }}
+          APPROVAL_RULESET_UPDATED_AT: ${{ needs.final-publish-challenge.outputs.ruleset_updated_at }}
+          ACCEPTED_ASSERTION_COMMIT_SHA: ${{ needs.final-publish-approval-wait.outputs.accepted_commit_sha }}
+          ACCEPTED_ASSERTION_CLAIM_SHA256: ${{ needs.final-publish-approval-wait.outputs.claim_sha256 }}
+          DRAFT_RELEASE_ID: ${{ needs.final-publish-challenge.outputs.draft_release_id }}
+          DRAFT_VERIFICATION_PATH: draft-verification/draft-verification.json
+          DRAFT_VERIFICATION_SHA256: ${{ needs.final-publish-challenge.outputs.draft_verification_sha256 }}
+          ASSET_MANIFEST_SHA256: ${{ needs.final-publish-challenge.outputs.asset_manifest_sha256 }}
+          RELEASE_ASSET_DIR: assets
+          PRERELEASE_INPUT: ${{ inputs.prerelease }}
+        run: python3 tools/ci/release_transaction.py --phase publish

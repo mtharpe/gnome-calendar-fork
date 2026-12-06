@@ -1,0 +1,103 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GcalConferenceAccountPage: Adw.NavigationPage {
+  title: _("Account");
+
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {}
+
+    content: Adw.PreferencesPage {
+      Adw.PreferencesGroup header_group {
+        Gtk.Box {
+          orientation: vertical;
+          spacing: 6;
+          halign: center;
+
+          Gtk.Image icon {
+            icon-name: "camera-video-symbolic";
+            pixel-size: 64;
+            margin-bottom: 6;
+          }
+
+          Gtk.Label name_label {
+            styles ["title-1"]
+          }
+
+          Gtk.Label status_label {
+            styles ["dim-label"]
+            wrap: true;
+            justify: center;
+          }
+        }
+      }
+
+      Adw.PreferencesGroup signin_group {
+        visible: false;
+
+        Adw.ActionRow signin_row {
+          title: _("Waiting for Sign-In");
+          use-markup: false;
+          subtitle-lines: 0;
+
+          [prefix]
+          Gtk.Spinner {
+            spinning: true;
+            valign: center;
+          }
+
+          [suffix]
+          Gtk.Button signin_cancel {
+            label: _("Cancel");
+            valign: center;
+          }
+        }
+      }
+
+      Adw.PreferencesGroup use_with_group {
+        title: _("Use With");
+      }
+
+      Adw.PreferencesGroup new_events_group {
+        title: _("New Events");
+        description: _("Only affects events you create from now on.");
+      }
+
+      Adw.PreferencesGroup meetings_group {
+        title: _("Meetings Created by Calendar");
+        visible: false;
+
+        Adw.ActionRow meetings_row {
+          use-markup: false;
+          activatable: true;
+
+          [suffix]
+          Gtk.Image meetings_warning {
+            icon-name: "dialog-warning-symbolic";
+            visible: false;
+            styles ["warning"]
+          }
+
+          [suffix]
+          Gtk.Image {
+            icon-name: "go-next-symbolic";
+          }
+        }
+      }
+
+      Adw.PreferencesGroup sign_in_group {
+        Adw.ButtonRow sign_in_row {
+          title: _("Sign In Again…");
+        }
+      }
+
+      Adw.PreferencesGroup remove_group {
+        Adw.ButtonRow remove_row {
+          title: _("Remove Account…");
+          styles ["destructive-action"]
+        }
+      }
+    };
+  };
+}

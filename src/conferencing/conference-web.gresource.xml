@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/gnome/calendar/conferencing">
+    <file>providers/zoom-web-protocol.js</file>
+    <file>providers/zoom-web-operation.js</file>
+  </gresource>
+</gresources>

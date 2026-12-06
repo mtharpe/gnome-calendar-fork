@@ -1,0 +1,15 @@
+/* Shell's .message-action-bin applies margins to every descendant. Reset them
+ * only inside our nested action area, then use layout spacing exactly once. */
+.calendar-snooze-area,
+.calendar-snooze-area * {
+    margin: 0 !important;
+}
+
+.calendar-snooze-area {
+    spacing: 8px;
+}
+
+.calendar-snooze-choices,
+.calendar-snooze-row {
+    spacing: 6px;
+}

@@ -1,0 +1,17 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GcalConferenceMeetingsPage: Adw.NavigationPage {
+  title: _("Meetings Created by Calendar");
+
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {}
+
+    content: Adw.PreferencesPage {
+      Adw.PreferencesGroup meetings_group {
+        description: _("Zoom meetings Calendar created with this account. If a calendar event was deleted elsewhere, its Zoom meeting may still exist. Deleting a meeting requires your confirmation.");
+      }
+    };
+  };
+}
