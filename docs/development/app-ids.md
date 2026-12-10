@@ -55,7 +55,7 @@ are not copied: connect each account once more in the new development app.
 ## Name
 
 The owner chose on 2026-12-05 that the public build is also called "Calendar" in
-GNOME, like the stock app. The icon (teal page with a video-call mark, striped for
+GNOME, like the stock app. The icon (Hatter blue calendar icon, striped for
 development) is what tells the two "Calendar" entries apart when both are installed. The
 metainfo still says it is a fork based on GNOME Calendar, with the fork's own developer
 and links.

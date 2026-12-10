@@ -50,8 +50,8 @@
   </keywords>
 
   <branding>
-    <color type="primary" scheme_preference="light">#7fd1cc</color>
-    <color type="primary" scheme_preference="dark">#0e5a5a</color>
+    <color type="primary" scheme_preference="light">#99c1f1</color>
+    <color type="primary" scheme_preference="dark">#1c5fb8</color>
   </branding>
 
   <url type="homepage">https://github.com/mtharpe/gnome-calendar-fork</url>

@@ -56,7 +56,7 @@ copies. Sign out and back in so GNOME Shell loads the extension.
 
 The app installs as `io.github.mtharpe.gnome_calendar`, side by side with the
 stock GNOME Calendar (`org.gnome.Calendar`), which it does not replace. In the app
-grid it is also called "Calendar"; tell the two apart by this fork's teal icon.
+grid it is also called "Calendar"; tell the two apart by this fork's Hatter blue calendar icon.
 Start it from the app grid or with:
 
 ```sh
