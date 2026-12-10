@@ -1,0 +1,8 @@
+[core]
+repo_version=1
+mode=archive-z2
+indexed-deltas=true
+
+[flatpak]
+title=Calendar (GNOME Calendar Fork)
+comment=GNOME Calendar with video conferencing, invitation replies, and reminder snooze
