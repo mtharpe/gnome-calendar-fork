@@ -316,6 +316,9 @@ get_result_metas_cb (GcalShellSearchProvider  *self,
     {
       g_autoptr (GcalEvent) event = g_list_model_get_item (self->events, i);
 
+      if (!event)
+        continue;
+
       /* The model holds its own reference, so the borrowed key stays valid. */
       if (!g_hash_table_insert (uid_to_event, (gpointer) gcal_event_get_uid (event), event))
         g_debug ("Shell search model lists the event %s twice", gcal_event_get_uid (event));
@@ -383,6 +386,9 @@ activate_result_cb (GcalShellSearchProvider  *self,
   for (size_t i = 0; self->events && i < g_list_model_get_n_items (self->events); i++)
     {
       g_autoptr (GcalEvent) candidate = g_list_model_get_item (self->events, i);
+
+      if (!candidate)
+        continue;
 
       if (g_strcmp0 (result, gcal_event_get_uid (candidate)) == 0)
         {
@@ -473,6 +479,9 @@ on_timeline_completed_cb (GcalTimeline            *timeline,
   for (size_t i = 0; i < g_list_model_get_n_items(G_LIST_MODEL (sorted_events)); i++)
     {
       g_autoptr (GcalEvent) event = g_list_model_get_item (G_LIST_MODEL (sorted_events), i);
+
+      if (!event)
+        continue;
 
       g_variant_builder_add (&builder, "s", gcal_event_get_uid (event));
     }
