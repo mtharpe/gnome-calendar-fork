@@ -391,6 +391,10 @@ recalculate_layout_blocks (GcalWeekGrid *self)
       GcalRange *event_range;
 
       event = g_list_model_get_item (G_LIST_MODEL (self->sort_model), i);
+
+      if (!event)
+        continue;
+
       g_assert (GCAL_IS_EVENT (event));
 
       if (!gcal_event_overlaps (event, range))
