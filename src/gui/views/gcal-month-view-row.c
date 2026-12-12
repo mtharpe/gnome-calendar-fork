@@ -574,6 +574,9 @@ prepare_layout_blocks (GcalMonthViewRow *self,
 
       event = g_list_model_get_item (self->events, i);
 
+      if (!event)
+        continue;
+
       if (!gcal_event_overlaps (event, self->range))
         continue;
 
@@ -755,6 +758,9 @@ recalculate_layout_blocks (GcalMonthViewRow *self)
       gint last_cell;
 
       event = g_list_model_get_item (self->events, i);
+
+      if (!event)
+        continue;
 
       if (!gcal_event_overlaps (event, self->range))
         continue;
@@ -1135,6 +1141,9 @@ gcal_month_view_row_size_allocate (GtkWidget *widget,
           GPtrArray *blocks;
 
           event = g_list_model_get_item (self->events, i);
+
+          if (!event)
+            continue;
 
           if (!gcal_event_overlaps (event, self->range))
             continue;

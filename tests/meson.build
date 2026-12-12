@@ -348,6 +348,12 @@ date_chooser_drop_test = executable('test-date-chooser-drop', 'test-date-chooser
   dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus'])
 test('date-chooser-drop', date_chooser_drop_test, env: test_env)
 
+# GTK's sort and filter models can report an index and still return NULL while
+# a refilter settles; the event-dot pass must skip such items.
+date_chooser_null_item_test = executable('test-date-chooser-null-item', 'test-date-chooser-null-item.c',
+  dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus'])
+test('date-chooser-null-item', date_chooser_null_item_test, env: test_env)
+
 # Shell search: activation, and subscription to its own timeline, over the test bus.
 shell_search_provider_test = executable('test-shell-search-provider', 'test-shell-search-provider.c',
   dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus',

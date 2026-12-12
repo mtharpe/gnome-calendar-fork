@@ -527,6 +527,9 @@ update_event_indicators (GcalDateChooser *self)
         {
           g_autoptr (GcalEvent) event = g_list_model_get_item (events, i);
 
+          if (!event)
+            continue;
+
           gcal_range_tree_add_range (events_at_range, gcal_event_get_range (event), event);
         }
     }
