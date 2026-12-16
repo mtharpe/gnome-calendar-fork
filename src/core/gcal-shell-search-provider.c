@@ -161,12 +161,18 @@ paintable_to_texture (GdkPaintable *paintable)
   return g_steal_pointer (&texture);
 }
 
+static void          on_timeline_completed_cb                    (GcalTimeline            *timeline,
+                                                                  GParamSpec              *pspec,
+                                                                  GcalShellSearchProvider *self);
+
 static gint
 sort_event_data (GcalEvent *a,
                  GcalEvent *b,
                  gpointer   user_data)
 {
-  return gcal_event_compare_with_current (a, b, GPOINTER_TO_INT (user_data));
+  const time_t *current_time = user_data;
+
+  return gcal_event_compare_with_current (a, b, *current_time);
 }
 
 static void
@@ -226,8 +232,11 @@ execute_search (GcalShellSearchProvider *self)
       g_string_append_c (search_query, ')');
     }
 
-  gcal_timeline_set_filter (self->timeline, search_query->str);
   g_application_hold (g_application_get_default ());
+  gcal_timeline_set_filter (self->timeline, search_query->str);
+
+  if (self->pending_search && gcal_timeline_is_complete (self->timeline))
+    on_timeline_completed_cb (self->timeline, NULL, self);
 
   GCAL_RETURN (FALSE);
 }
@@ -241,7 +250,7 @@ schedule_search (GcalShellSearchProvider *self,
 
   /* don't attempt searches for nothing or for a single character */
   if (g_strv_length (terms) == 0 ||
-      (g_strv_length (terms) == 1 && g_utf8_strlen (terms[0], -1) == 1))
+      (g_strv_length (terms) == 1 && g_utf8_strlen (terms[0], -1) <= 1))
     {
       g_dbus_method_invocation_return_value (invocation, g_variant_new ("(as)", NULL));
       GCAL_RETURN ();
@@ -312,12 +321,9 @@ get_result_metas_cb (GcalShellSearchProvider  *self,
 
   uid_to_event = g_hash_table_new (g_str_hash, g_str_equal);
 
-  for (size_t i = 0; i < g_list_model_get_n_items (self->events); i++)
+  for (size_t i = 0; self->events && i < g_list_model_get_n_items (self->events); i++)
     {
       g_autoptr (GcalEvent) event = g_list_model_get_item (self->events, i);
-
-      if (!event)
-        continue;
 
       /* The model holds its own reference, so the borrowed key stays valid. */
       if (!g_hash_table_insert (uid_to_event, (gpointer) gcal_event_get_uid (event), event))
@@ -333,6 +339,7 @@ get_result_metas_cb (GcalShellSearchProvider  *self,
       g_autoptr (GDateTime) local_datetime = NULL;
       g_autofree gchar *start_date = NULL;
       g_autofree gchar *desc = NULL;
+      const gchar *location;
 
       uuid = results[i];
       event = g_hash_table_lookup (uid_to_event, uuid);
@@ -351,14 +358,19 @@ get_result_metas_cb (GcalShellSearchProvider  *self,
 
       paintable = gcal_util_get_circle_paintable_from_color (gcal_event_get_color (event), 96);
       texture = paintable_to_texture (paintable);
-      icon_variant = g_icon_serialize (G_ICON (texture));
-      g_variant_builder_add (&builder, "{sv}", "icon", icon_variant);
+      if (texture)
+        {
+          icon_variant = g_icon_serialize (G_ICON (texture));
+          if (icon_variant)
+            g_variant_builder_add (&builder, "{sv}", "icon", icon_variant);
+        }
 
       local_datetime = g_date_time_to_local (gcal_event_get_date_start (event));
       start_date = g_date_time_format (local_datetime, gcal_event_get_all_day (event) ? "%x" : "%c");
 
-      if (gcal_event_get_location (event))
-        desc = g_strconcat (start_date, ". ", gcal_event_get_location (event), NULL);
+      location = gcal_event_get_location (event);
+      if (location && *location)
+        desc = g_strconcat (start_date, ". ", location, NULL);
       else
         desc = g_strdup (start_date);
 
@@ -386,9 +398,6 @@ activate_result_cb (GcalShellSearchProvider  *self,
   for (size_t i = 0; self->events && i < g_list_model_get_n_items (self->events); i++)
     {
       g_autoptr (GcalEvent) candidate = g_list_model_get_item (self->events, i);
-
-      if (!candidate)
-        continue;
 
       if (g_strcmp0 (result, gcal_event_get_uid (candidate)) == 0)
         {
@@ -460,9 +469,7 @@ on_timeline_completed_cb (GcalTimeline            *timeline,
   if (!gcal_timeline_is_complete (timeline))
     GCAL_RETURN ();
 
-  g_assert (G_IS_LIST_MODEL (self->events));
-
-  if (g_list_model_get_n_items(self->events) == 0)
+  if (!self->events || g_list_model_get_n_items (self->events) == 0)
     {
       g_dbus_method_invocation_return_value (self->pending_search->invocation, g_variant_new ("(as)", NULL));
       GCAL_GOTO (out);
@@ -473,18 +480,17 @@ on_timeline_completed_cb (GcalTimeline            *timeline,
   current_time_t = time (NULL);
   sorted_events = gtk_sort_list_model_new (g_object_ref (self->events),
                                            GTK_SORTER (gtk_custom_sorter_new ((GCompareDataFunc) sort_event_data,
-                                                                              GINT_TO_POINTER (current_time_t),
+                                                                              &current_time_t,
                                                                               NULL)));
 
   for (size_t i = 0; i < g_list_model_get_n_items(G_LIST_MODEL (sorted_events)); i++)
     {
       g_autoptr (GcalEvent) event = g_list_model_get_item (G_LIST_MODEL (sorted_events), i);
 
-      if (!event)
-        continue;
-
       g_variant_builder_add (&builder, "s", gcal_event_get_uid (event));
     }
+
+  g_clear_object (&sorted_events);
 
   g_dbus_method_invocation_return_value (self->pending_search->invocation, g_variant_new ("(as)", &builder));
 

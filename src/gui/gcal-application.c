@@ -121,6 +121,11 @@ gcal_application_open_event (GSimpleAction *sync,
 
   g_debug ("Opening event %s", event_uuid);
 
+  if (!self->window)
+    g_application_activate (G_APPLICATION (self));
+
+  g_return_if_fail (self->window != NULL);
+
   gcal_window_open_event_by_uuid (GCAL_WINDOW (self->window), event_uuid);
   gtk_window_present (GTK_WINDOW (self->window));
 }

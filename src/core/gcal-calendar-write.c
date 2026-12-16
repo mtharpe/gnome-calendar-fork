@@ -111,6 +111,67 @@ complete_write (GTask                    *task,
   g_task_return_pointer (task, result, (GDestroyNotify) gcal_calendar_write_result_free);
 }
 
+static gint64
+snapshot_occurrence_start (ECalClient    *client,
+                           ECalComponent *snapshot)
+{
+  ICalComponent *ical;
+  ICalTime *when = NULL;
+  ICalProperty *prop = NULL;
+  ICalParameter *tzid_param = NULL;
+  ICalTimezone *zone = NULL;
+  gint64 start = 0;
+
+  if (!snapshot)
+    return 0;
+
+  ical = e_cal_component_get_icalcomponent (snapshot);
+  if (!ical)
+    return 0;
+
+  when = i_cal_component_get_recurrenceid (ical);
+  if (when && !i_cal_time_is_null_time (when))
+    prop = i_cal_component_get_first_property (ical, I_CAL_RECURRENCEID_PROPERTY);
+  else
+    {
+      g_clear_object (&when);
+      when = i_cal_component_get_dtstart (ical);
+      prop = i_cal_component_get_first_property (ical, I_CAL_DTSTART_PROPERTY);
+    }
+
+  if (when && !i_cal_time_is_null_time (when))
+    {
+      if (i_cal_time_is_utc (when))
+        zone = i_cal_timezone_get_utc_timezone ();
+      else if (!i_cal_time_is_date (when))
+        {
+          tzid_param = prop ? i_cal_property_get_first_parameter (prop, I_CAL_TZID_PARAMETER) : NULL;
+          if (tzid_param)
+            {
+              const gchar *tzid = i_cal_parameter_get_tzid (tzid_param);
+              zone = i_cal_timezone_get_builtin_timezone (tzid);
+              if (!zone)
+                zone = i_cal_timezone_get_builtin_timezone_from_tzid (tzid);
+              if (!zone && client)
+                zone = e_cal_client_tzlookup_cb (tzid, client, NULL, NULL);
+            }
+          if (!zone)
+            zone = i_cal_time_get_timezone (when);
+        }
+      if (!zone && client)
+        zone = e_cal_client_get_default_timezone (client);
+      if (!zone)
+        zone = i_cal_timezone_get_utc_timezone ();
+
+      start = (gint64) i_cal_time_as_timet_with_zone (when, zone);
+    }
+
+  g_clear_object (&tzid_param);
+  g_clear_object (&prop);
+  g_clear_object (&when);
+  return start;
+}
+
 static void
 on_removed (GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -126,8 +187,12 @@ on_removed (GObject *source, GAsyncResult *result, gpointer data)
   else
     {
       g_autofree char *rid = e_cal_component_get_recurid_as_string (write->snapshot);
-      gcal_reminders_withdraw_event (g_application_get_default (), write->source_uid, write->source_event_uid, rid,
-                                     write->kind == GCAL_CALENDAR_WRITE_REMOVE && write->mod == GCAL_RECURRENCE_MOD_ALL);
+      GcalRecurrenceModType withdraw_mod = write->kind == GCAL_CALENDAR_WRITE_REMOVE
+                                         ? write->mod
+                                         : (rid ? GCAL_RECURRENCE_MOD_THIS_ONLY : GCAL_RECURRENCE_MOD_ALL);
+      gint64 occur_start = snapshot_occurrence_start (E_CAL_CLIENT (source), write->snapshot);
+      gcal_reminders_withdraw_event (g_application_get_default (), write->source_uid, write->source_event_uid,
+                                     rid, occur_start, withdraw_mod);
       complete_write (task, GCAL_CALENDAR_WRITE_CONFIRMED, NULL);
     }
 }
@@ -362,6 +427,20 @@ on_updated (GObject *source, GAsyncResult *result, gpointer data)
                            : g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "Calendar update was not confirmed"));
   else if (write->rezone_tzid)
     rezone_find (g_steal_pointer (&task));
+  else
+    complete_write (task, GCAL_CALENDAR_WRITE_CONFIRMED, NULL);
+}
+
+static void
+on_reply_received (GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr (GTask) task = data;
+  g_autoptr (GError) error = NULL;
+
+  if (!e_cal_client_receive_objects_finish (E_CAL_CLIENT (source), result, &error))
+    complete_write (task, GCAL_CALENDAR_WRITE_UNKNOWN,
+                    error ? g_steal_pointer (&error)
+                          : g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "Calendar invitation reply was not confirmed"));
   else
     complete_write (task, GCAL_CALENDAR_WRITE_CONFIRMED, NULL);
 }
@@ -1023,7 +1102,7 @@ native_preflight (WriteRequest *request, gboolean waited)
       g_task_return_error (task, g_steal_pointer (&error));
       return;
     }
-  if (kind < GCAL_CALENDAR_WRITE_CREATE || kind > GCAL_CALENDAR_WRITE_MOVE)
+  if (kind < GCAL_CALENDAR_WRITE_CREATE || kind > GCAL_CALENDAR_WRITE_RECEIVE_REPLY)
     {
       g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unknown calendar write operation");
       return;
@@ -1112,17 +1191,14 @@ native_preflight (WriteRequest *request, gboolean waited)
                                   flags, cancellable, on_created, g_object_ref (task));
       break;
     case GCAL_CALENDAR_WRITE_MOVE:
-      if (g_str_equal (write->source_uid, write->destination_uid))
+      if (!g_str_equal (write->source_uid, write->destination_uid))
         {
-          write->destination_event_uid = g_strdup (write->source_event_uid);
-          e_cal_client_modify_object (client, e_cal_component_get_icalcomponent (snapshot),
-                                      (ECalObjModType) mod, E_CAL_OPERATION_FLAG_NONE,
-                                      cancellable, on_updated, g_object_ref (task));
+          e_cal_client_create_object (write->destination_client, e_cal_component_get_icalcomponent (snapshot),
+                                      E_CAL_OPERATION_FLAG_NONE, cancellable, on_created, g_object_ref (task));
+          break;
         }
-      else
-        e_cal_client_create_object (write->destination_client, e_cal_component_get_icalcomponent (snapshot),
-                                    E_CAL_OPERATION_FLAG_NONE, cancellable, on_created, g_object_ref (task));
-      break;
+      write->destination_event_uid = g_strdup (write->source_event_uid);
+      G_GNUC_FALLTHROUGH;
     case GCAL_CALENDAR_WRITE_UPDATE:
       /* Only what is sent changes: the snapshot and its identity stay. */
       if (mod == GCAL_RECURRENCE_MOD_THIS_AND_FUTURE && e_cal_component_is_instance (snapshot) && splits_at_sent_rid (calendar))
@@ -1138,6 +1214,19 @@ native_preflight (WriteRequest *request, gboolean waited)
       rid = mod == GCAL_RECURRENCE_MOD_ALL ? NULL : e_cal_component_get_recurid_as_string (snapshot);
       e_cal_client_remove_object (client, write->source_event_uid, rid, (ECalObjModType) mod,
                                   flags, cancellable, on_removed, g_object_ref (task));
+      break;
+    case GCAL_CALENDAR_WRITE_RECEIVE_REPLY:
+      {
+        /* EWS and Microsoft 365 backends deliver meeting responses via iTIP
+         * METHOD:REPLY passed to e_cal_client_receive_objects(). */
+        ICalComponent *vcal = i_cal_component_new_vcalendar ();
+        ICalComponent *vevent = i_cal_component_clone (e_cal_component_get_icalcomponent (snapshot));
+
+        i_cal_component_set_method (vcal, I_CAL_METHOD_REPLY);
+        i_cal_component_take_component (vcal, vevent);
+        e_cal_client_receive_objects (client, vcal, flags, cancellable, on_reply_received, g_object_ref (task));
+        g_object_unref (vcal);
+      }
       break;
     }
 }
@@ -1227,6 +1316,7 @@ typedef struct
   ECalClient *client;
   char *uid, *rid;
   GSList *components;
+  ICalTimezone *default_zone;
   ICalTimezone *zone;
   ICalTime *requested;
   ICalComponent *found;
@@ -1254,7 +1344,7 @@ static ICalTimezone *
 instance_timezone (const char *tzid, gpointer data, GCancellable *cancel, GError **error)
 {
   InstanceLookup *lookup = data;
-  if (!tzid || !*tzid) return lookup->zone;
+  if (!tzid || !*tzid) return lookup->default_zone;
   if (g_str_equal (tzid, "UTC")) return i_cal_timezone_get_utc_timezone ();
   ICalTimezone *zone = i_cal_timezone_get_builtin_timezone (tzid);
   if (!zone) zone = i_cal_timezone_get_builtin_timezone_from_tzid (tzid);
@@ -1332,6 +1422,7 @@ resolve_instance_thread (GTask *task, gpointer source, gpointer data, GCancellab
     { g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid recurrence identity"); return; }
   ICalTimezone *default_zone = e_cal_client_get_default_timezone (lookup->client);
   if (!default_zone) default_zone = i_cal_timezone_get_utc_timezone ();
+  lookup->default_zone = default_zone;
   lookup->zone = default_zone;
   for (GSList *l = lookup->components; l; l = l->next)
     {
@@ -1518,8 +1609,8 @@ find_later_instance (ICalComponent *component, ICalTime *start, ICalTime *end,
                      gpointer data, GCancellable *cancel, GError **error)
 {
   InstanceLookup *lookup = data;
-  ICalTimezone *zone = i_cal_time_is_date (start) ? NULL : i_cal_time_get_timezone (start);
-  gint64 at = i_cal_time_as_timet_with_zone (start, zone ? zone : lookup->zone);
+  ICalTimezone *zone = i_cal_time_is_date (start) ? lookup->zone : (i_cal_time_get_timezone (start) ?: lookup->default_zone);
+  gint64 at = i_cal_time_as_timet_with_zone (start, zone);
   if (at < lookup->at)
     return TRUE;
   for (guint i = 0; i < lookup->stored->len; i++)
@@ -1684,6 +1775,7 @@ check_occurrences_thread (GTask *task, gpointer source, gpointer data, GCancella
     { g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Invalid recurrence identity"); return; }
   ICalTimezone *default_zone = lookup->client ? e_cal_client_get_default_timezone (lookup->client) : NULL;
   if (!default_zone) default_zone = i_cal_timezone_get_utc_timezone ();
+  lookup->default_zone = default_zone;
   lookup->zone = default_zone;
   for (GSList *l = lookup->components; l; l = l->next)
     {

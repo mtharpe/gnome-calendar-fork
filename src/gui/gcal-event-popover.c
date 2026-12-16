@@ -480,9 +480,31 @@ static void
 add_meeting (GcalEventPopover *self,
              const gchar      *url)
 {
+  g_autofree gchar *trimmed = NULL;
   GtkWidget *row;
 
-  row = gcal_meeting_row_new (url);
+  if (!url || !*url)
+    return;
+
+  trimmed = g_strstrip (g_strdup (url));
+  if (!*trimmed)
+    return;
+
+  for (GtkWidget *child = gtk_widget_get_first_child (GTK_WIDGET (self->meetings_listbox));
+       child;
+       child = gtk_widget_get_next_sibling (child))
+    {
+      if (GCAL_IS_MEETING_ROW (child))
+        {
+          g_autofree gchar *existing_url = NULL;
+
+          g_object_get (child, "url", &existing_url, NULL);
+          if (g_strcmp0 (existing_url, trimmed) == 0)
+            return;
+        }
+    }
+
+  row = gcal_meeting_row_new (trimmed);
   g_signal_connect (row, "join-meeting", G_CALLBACK (on_join_meeting_cb), self);
   gtk_list_box_append (self->meetings_listbox, row);
 
@@ -834,14 +856,24 @@ set_reply_busy (GcalEventPopover *self,
 static void
 set_up_reply (GcalEventPopover *self)
 {
+  GApplication *app = g_application_get_default ();
+  GcalContext *context = GCAL_IS_APPLICATION (app) ? gcal_application_get_context (GCAL_APPLICATION (app)) : NULL;
+  GcalManager *manager = context ? gcal_context_get_manager (context) : NULL;
+  GcalTimeline *timeline = manager ? gcal_manager_get_timeline (manager) : NULL;
   const gchar * const *my_addresses = (const gchar * const *) self->my_addresses;
+  GcalEventAttendeePartStat stored_reply;
+  GcalEventAttendeePartStat effective_reply;
 
-  self->my_reply = gcal_event_get_my_reply (self->event, my_addresses);
+  stored_reply = gcal_event_get_my_reply (self->event, my_addresses);
+  effective_reply = timeline ? gcal_timeline_get_effective_reply (timeline, self->event) : stored_reply;
+  self->my_reply = effective_reply != GCAL_EVENT_ATTENDEE_PART_NONE ? effective_reply : stored_reply;
   self->pending_reply = GCAL_EVENT_ATTENDEE_PART_NONE;
-  self->reply_requested = gcal_event_reply_is_pending (self->event, my_addresses);
+  self->reply_requested = (effective_reply == stored_reply) && gcal_event_reply_is_pending (self->event, my_addresses);
 
   gtk_widget_set_visible (self->reply_box, gcal_event_can_reply (self->event, my_addresses));
   show_reply (self, self->my_reply);
+  if (self->my_reply != stored_reply)
+    show_my_reply_in_invitees (self, self->my_reply);
 }
 
 /*
@@ -859,7 +891,8 @@ typedef struct
   GWeakRef                   window;
   GCancellable              *cancellable;
   GcalTimeline              *timeline;
-  gchar                     *suppressed_uid;
+  gchar                     *pending_uid;
+  gboolean                   hidden_by_decline;
 } ReplyOperation;
 
 static ReplyOperation *
@@ -894,7 +927,7 @@ reply_operation_free (ReplyOperation *op)
   g_weak_ref_clear (&op->window);
   g_clear_object (&op->cancellable);
   g_clear_object (&op->timeline);
-  g_clear_pointer (&op->suppressed_uid, g_free);
+  g_clear_pointer (&op->pending_uid, g_free);
   g_free (op);
 }
 
@@ -913,54 +946,13 @@ reply_operation_dup_popover (ReplyOperation *op)
 }
 
 /*
- * Optimistic decline
+ * Optimistic reply
  *
- * A declined meeting is hidden as soon as the user clicks, before the write
- * reaches EDS. A successful write keeps it hidden long enough for the monitor
- * to replace the event; a failed one brings it back and says so.
+ * A reply (Accept, Maybe, or Decline) is recorded on the timeline as soon as
+ * the user commits so the grid, popover, inbox, and declined filter update
+ * immediately. A confirmed write stays active until the monitor delivers the
+ * updated component from EDS; a failed write reverts it immediately.
  */
-
-typedef struct
-{
-  GcalTimeline *timeline;
-  gchar        *uid;
-} PendingDeclineRemoval;
-
-static gboolean
-remove_pending_decline_cb (gpointer user_data)
-{
-  PendingDeclineRemoval *removal = user_data;
-
-  gcal_timeline_remove_pending_decline (removal->timeline, removal->uid);
-
-  return G_SOURCE_REMOVE;
-}
-
-static void
-pending_decline_removal_free (gpointer user_data)
-{
-  PendingDeclineRemoval *removal = user_data;
-
-  g_clear_object (&removal->timeline);
-  g_clear_pointer (&removal->uid, g_free);
-  g_free (removal);
-}
-
-static void
-schedule_pending_decline_removal (GcalTimeline *timeline,
-                                  const gchar  *uid)
-{
-  PendingDeclineRemoval *removal = g_new0 (PendingDeclineRemoval, 1);
-
-  removal->timeline = g_object_ref (timeline);
-  removal->uid = g_strdup (uid);
-
-  g_timeout_add_seconds_full (G_PRIORITY_DEFAULT,
-                              2,
-                              remove_pending_decline_cb,
-                              removal,
-                              pending_decline_removal_free);
-}
 
 static gboolean
 hide_declined_enabled (void)
@@ -975,17 +967,12 @@ hide_declined_enabled (void)
   return settings && g_settings_get_boolean (settings, "hide-declined-events");
 }
 
-/* Hides the meeting at once so declining feels immediate. Only a Declined
- * reply, and only while declined events are hidden. */
 static void
-apply_pending_decline (ReplyOperation *op,
-                       GcalReplyScope  scope)
+apply_pending_reply (ReplyOperation *op,
+                     GcalReplyScope  scope)
 {
   GcalTimeline *timeline;
   GcalCalendar *calendar;
-
-  if (op->reply != GCAL_EVENT_ATTENDEE_PART_DECLINED || !hide_declined_enabled ())
-    return;
 
   calendar = gcal_event_get_calendar (op->event);
   if (!calendar)
@@ -998,30 +985,32 @@ apply_pending_decline (ReplyOperation *op,
   if (scope == GCAL_REPLY_SCOPE_ALL)
     {
       /* The rid-less series form; each instance of the series matches it. */
-      op->suppressed_uid = g_strdup_printf ("%s:%s",
-                                            gcal_calendar_get_id (calendar),
-                                            e_cal_component_get_uid (gcal_event_get_component (op->event)));
+      op->pending_uid = g_strdup_printf ("%s:%s",
+                                         gcal_calendar_get_id (calendar),
+                                         e_cal_component_get_uid (gcal_event_get_component (op->event)));
     }
   else
     {
-      op->suppressed_uid = g_strdup (gcal_event_get_uid (op->event));
+      op->pending_uid = g_strdup (gcal_event_get_uid (op->event));
     }
 
+  op->hidden_by_decline = (op->reply == GCAL_EVENT_ATTENDEE_PART_DECLINED && hide_declined_enabled ());
   op->timeline = g_object_ref (timeline);
-  gcal_timeline_add_pending_decline (op->timeline, op->suppressed_uid);
+  gcal_timeline_set_pending_reply (op->timeline, op->pending_uid, op->reply);
 }
 
-/* The reply did not land: the meeting must come back right away. */
+/* The reply did not land: revert the optimistic state right away. */
 static void
-discard_pending_decline (ReplyOperation *op)
+discard_pending_reply (ReplyOperation *op)
 {
-  if (!op->timeline || !op->suppressed_uid)
+  if (!op->timeline || !op->pending_uid)
     return;
 
-  gcal_timeline_remove_pending_decline (op->timeline, op->suppressed_uid);
+  gcal_timeline_remove_pending_reply (op->timeline, op->pending_uid);
 
   g_clear_object (&op->timeline);
-  g_clear_pointer (&op->suppressed_uid, g_free);
+  g_clear_pointer (&op->pending_uid, g_free);
+  op->hidden_by_decline = FALSE;
 }
 
 /* On the window if it is still shown, so the message survives the popover. */
@@ -1046,12 +1035,14 @@ static void
 on_reply_not_saved (ReplyOperation *op,
                     gboolean        notify)
 {
-  if (!op->suppressed_uid)
+  gboolean was_hidden = op->hidden_by_decline;
+
+  if (!op->pending_uid)
     return;
 
-  discard_pending_decline (op);
+  discard_pending_reply (op);
 
-  if (notify)
+  if (notify && was_hidden)
     show_reply_failed_toast (op);
 }
 
@@ -1155,12 +1146,13 @@ on_reply_saved_cb (GObject      *source,
 
   if (saved)
     {
-      if (op->timeline && op->suppressed_uid)
+      if (op->timeline && op->pending_uid)
         {
-          /* Keep the meeting hidden a moment while the monitor catches up. */
-          schedule_pending_decline_removal (op->timeline, op->suppressed_uid);
+          /* Keep the optimistic reply active until the monitor delivers the
+           * updated component from EDS (no fixed 2s race). */
+          gcal_timeline_confirm_pending_reply (op->timeline, op->pending_uid);
           g_clear_object (&op->timeline);
-          g_clear_pointer (&op->suppressed_uid, g_free);
+          g_clear_pointer (&op->pending_uid, g_free);
         }
 
       if (self)
@@ -1213,7 +1205,7 @@ static void
 save_reply (ReplyOperation *op,
             GcalReplyScope  scope)
 {
-  apply_pending_decline (op, scope);
+  apply_pending_reply (op, scope);
 
   gcal_event_reply_async (op->manager,
                           op->event,
@@ -1281,18 +1273,32 @@ on_action_button_clicked_cb (GtkButton        *action_button,
 }
 
 static void
+on_export_file_contents_replaced_cb (GObject      *source_object,
+                                     GAsyncResult *res,
+                                     gpointer      user_data)
+{
+  g_autofree gchar *contents = user_data;
+  g_autoptr (GError) error = NULL;
+
+  if (!g_file_replace_contents_finish (G_FILE (source_object), res, NULL, &error))
+    g_warning ("Error writing exported file: %s", error->message);
+}
+
+static void
 on_file_dialog_save_cb (GObject      *object,
                         GAsyncResult *res,
                         gpointer      user_data)
 {
   g_autoptr (GcalEventPopover) self = user_data;
-  g_autofree gchar* contents = NULL;
+  g_autofree gchar *contents = NULL;
   g_autoptr (GError) error = NULL;
   g_autoptr (GFile) file = NULL;
   ECalComponent *component = NULL;
   ICalComponent *icalcomp = NULL;
   GcalCalendar *calendar = NULL;
   ECalClient *client = NULL;
+  gchar *owned_contents;
+  gsize length;
 
   file = gtk_file_dialog_save_finish (GTK_FILE_DIALOG (object), res, &error);
   if (error)
@@ -1302,21 +1308,37 @@ on_file_dialog_save_cb (GObject      *object,
       return;
     }
 
-  component = gcal_event_get_component (self->event);
-  icalcomp = e_cal_component_get_icalcomponent (component);
-  calendar = gcal_event_get_calendar (self->event);
-  client = gcal_calendar_get_client (calendar);
-  contents = e_cal_client_get_component_as_string (client, icalcomp);
+  if (!file || !self->event)
+    return;
 
-  g_file_replace_contents (file,
-                           contents,
-                           strlen (contents),
-                           NULL,
-                           FALSE,
-                           G_FILE_CREATE_REPLACE_DESTINATION,
-                           NULL,
-                           NULL,
-                           NULL);
+  component = gcal_event_get_component (self->event);
+  icalcomp = component ? e_cal_component_get_icalcomponent (component) : NULL;
+  calendar = gcal_event_get_calendar (self->event);
+  client = calendar ? gcal_calendar_get_client (calendar) : NULL;
+  if (!client || !icalcomp)
+    {
+      g_warning ("Cannot export event: calendar client or component is unavailable");
+      return;
+    }
+
+  contents = e_cal_client_get_component_as_string (client, icalcomp);
+  if (!contents)
+    {
+      g_warning ("Cannot export event: failed to serialize iCalendar component");
+      return;
+    }
+
+  length = strlen (contents);
+  owned_contents = g_steal_pointer (&contents);
+  g_file_replace_contents_async (file,
+                                 owned_contents,
+                                 length,
+                                 NULL,
+                                 FALSE,
+                                 G_FILE_CREATE_REPLACE_DESTINATION,
+                                 NULL,
+                                 on_export_file_contents_replaced_cb,
+                                 owned_contents);
 }
 
 
@@ -1351,9 +1373,19 @@ on_ics_export_button_clicked_cb (GtkButton        *button,
 
 typedef struct
 {
-  GcalEventPopover *popover;
+  GWeakRef popover;
+  GWeakRef window;
   char *url;
 } UriLaunchRequest;
+
+static void
+uri_launch_request_free (UriLaunchRequest *request)
+{
+  g_weak_ref_clear (&request->popover);
+  g_weak_ref_clear (&request->window);
+  g_free (request->url);
+  g_free (request);
+}
 
 static void
 on_copy_link_chosen (GObject *source, GAsyncResult *result, gpointer data)
@@ -1376,51 +1408,62 @@ on_uri_launched_cb (GObject      *source_object,
                     gpointer      user_data)
 {
   UriLaunchRequest *request = user_data;
-  GcalEventPopover *self = request->popover;
+  g_autoptr (GcalEventPopover) self = g_weak_ref_get (&request->popover);
+  g_autoptr (GtkWindow) window = g_weak_ref_get (&request->window);
   g_autoptr (GError) error = NULL;
 
   if (!gtk_uri_launcher_launch_finish (GTK_URI_LAUNCHER (source_object), result, &error))
     {
-      g_autofree char *body = NULL;
-      AdwDialog *dialog;
+      if (!g_error_matches (error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED))
+        {
+          if (self && gtk_widget_get_root (GTK_WIDGET (self)) != NULL)
+            gtk_popover_popdown (GTK_POPOVER (self));
 
-      /* Never fail silently: say why, and let the link be copied. */
-      body = g_strdup_printf (_ ("Calendar could not open this link. %s\n\n%s"),
-                              error ? error->message : _ ("No application is available to handle it."),
-                              request->url);
-      dialog = adw_alert_dialog_new (_ ("Could Not Open the Link"), body);
-      adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
-                                      "close", _ ("_Close"),
-                                      "copy", _ ("_Copy Link"),
-                                      NULL);
-      adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "close");
-      adw_alert_dialog_choose (ADW_ALERT_DIALOG (dialog), GTK_WIDGET (self), NULL,
-                               on_copy_link_chosen, g_strdup (request->url));
+          if (window && !gtk_widget_in_destruction (GTK_WIDGET (window)))
+            {
+              g_autofree char *body = NULL;
+              AdwDialog *dialog;
+
+              /* Never fail silently: say why, and let the link be copied. */
+              body = g_strdup_printf (_ ("Calendar could not open this link. %s\n\n%s"),
+                                      error ? error->message : _ ("No application is available to handle it."),
+                                      request->url);
+              dialog = adw_alert_dialog_new (_ ("Could Not Open the Link"), body);
+              adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
+                                              "close", _ ("_Close"),
+                                              "copy", _ ("_Copy Link"),
+                                              NULL);
+              adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "close");
+              adw_alert_dialog_choose (ADW_ALERT_DIALOG (dialog), GTK_WIDGET (window), NULL,
+                                       on_copy_link_chosen, g_strdup (request->url));
+            }
+        }
     }
-  else
+  else if (self && gtk_widget_get_root (GTK_WIDGET (self)) != NULL)
     {
       gtk_popover_popdown (GTK_POPOVER (self));
     }
 
-  g_object_unref (request->popover);
-  g_free (request->url);
-  g_free (request);
+  uri_launch_request_free (request);
 }
 
 static void
-on_join_meeting_cb (GcalMeetingRow   *meeting_row,
-                    const gchar      *url,
-                    GcalEventPopover *self)
+launch_uri (GcalEventPopover *self,
+            const gchar      *url)
 {
   g_autoptr (GtkUriLauncher) uri_launcher = NULL;
+  GtkRoot *root;
   GtkWindow *window;
+  UriLaunchRequest *request;
 
-  window = GTK_WINDOW (gtk_widget_get_root (GTK_WIDGET (self)));
-  g_assert (window != NULL);
+  root = gtk_widget_get_root (GTK_WIDGET (self));
+  window = GTK_IS_WINDOW (root) ? GTK_WINDOW (root) : NULL;
+  g_return_if_fail (window != NULL);
 
   uri_launcher = gtk_uri_launcher_new (url);
-  UriLaunchRequest *request = g_new0 (UriLaunchRequest, 1);
-  request->popover = g_object_ref (self);
+  request = g_new0 (UriLaunchRequest, 1);
+  g_weak_ref_init (&request->popover, self);
+  g_weak_ref_init (&request->window, window);
   request->url = g_strdup (url);
   gtk_uri_launcher_launch (uri_launcher,
                            window,
@@ -1430,31 +1473,38 @@ on_join_meeting_cb (GcalMeetingRow   *meeting_row,
 }
 
 static void
+on_join_meeting_cb (GcalMeetingRow   *meeting_row,
+                    const gchar      *url,
+                    GcalEventPopover *self)
+{
+  launch_uri (self, url);
+}
+
+static void
 on_map_button_clicked_cb (GtkButton        *action_button,
                           GcalEventPopover *self)
 {
-  g_autoptr (GtkUriLauncher) uri_launcher = NULL;
   g_autofree gchar *location = NULL;
+  g_autofree gchar *escaped_location = NULL;
   g_autofree gchar *uri = NULL;
-  GtkWindow *window;
-
-  window = GTK_WINDOW (gtk_widget_get_root (GTK_WIDGET (self)));
-  g_assert (window != NULL);
 
   location = g_strdup (gcal_event_get_location (self->event));
-  g_strstrip (location);
+  if (!location)
+    return;
 
-  uri = g_strconcat ("maps:q=", location, NULL);
-  g_assert (g_uri_is_valid (uri, G_URI_FLAGS_NONE, NULL));
-  uri_launcher = gtk_uri_launcher_new (uri);
-  UriLaunchRequest *request = g_new0 (UriLaunchRequest, 1);
-  request->popover = g_object_ref (self);
-  request->url = g_strdup (uri);
-  gtk_uri_launcher_launch (uri_launcher,
-                           window,
-                           NULL,
-                           on_uri_launched_cb,
-                           request);
+  g_strstrip (location);
+  if (!*location)
+    return;
+
+  escaped_location = g_uri_escape_string (location, NULL, TRUE);
+  uri = g_strconcat ("maps:q=", escaped_location, NULL);
+  if (!g_uri_is_valid (uri, G_URI_FLAGS_NONE, NULL))
+    {
+      g_warning ("Could not construct a valid maps URI");
+      return;
+    }
+
+  launch_uri (self, uri);
 }
 
 static void

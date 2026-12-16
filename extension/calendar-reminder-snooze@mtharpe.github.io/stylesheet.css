@@ -6,10 +6,16 @@
 }
 
 .calendar-snooze-area {
+    padding-top: 8px;
     spacing: 8px;
 }
 
 .calendar-snooze-choices,
 .calendar-snooze-row {
-    spacing: 6px;
+    spacing: 8px;
+}
+
+.calendar-snooze-choices .notification-button {
+    padding-left: 8px;
+    padding-right: 8px;
 }

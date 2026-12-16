@@ -21,9 +21,15 @@ gcal_test_calendar_model_new (void)
                                          "source-type", E_CAL_CLIENT_SOURCE_TYPE_EVENTS, NULL);
 
       if (i == 0)
-        source_client = client;
+        {
+          g_clear_object (&source_client);
+          source_client = client;
+        }
       else
-        destination_client = client;
+        {
+          g_clear_object (&destination_client);
+          destination_client = client;
+        }
       g_list_store_append (model, calendar);
     }
   return model;
@@ -166,7 +172,8 @@ __wrap_e_cal_client_get_objects_for_uid (ECalClient *client, const char *uid,
 {
   __wrap_e_cal_client_get_object (client, uid, NULL, cancel, callback, data);
   gcal_test_calendar_transport.uid_set_lookups++;
-  g_object_set_data_full (G_OBJECT (gcal_test_calendar_transport.lookup_task), "uid-completion", g_object_ref (data), g_object_unref);
+  if (G_IS_TASK (data))
+    g_object_set_data_full (G_OBJECT (gcal_test_calendar_transport.lookup_task), "uid-completion", g_object_ref (data), g_object_unref);
   g_task_set_source_tag (gcal_test_calendar_transport.lookup_task, e_cal_client_get_objects_for_uid);
 }
 
@@ -174,8 +181,14 @@ gboolean
 __wrap_e_cal_client_get_objects_for_uid_finish (ECalClient *client, GAsyncResult *result,
                                                GSList **components, GError **error)
 {
-  *components = g_task_propagate_pointer (G_TASK (result), error);
-  return *components != NULL;
+  GError *local = NULL;
+  *components = g_task_propagate_pointer (G_TASK (result), &local);
+  if (local)
+    {
+      g_propagate_error (error, local);
+      return FALSE;
+    }
+  return TRUE;
 }
 
 void
@@ -258,6 +271,26 @@ gcal_test_calendar_complete_remove (gboolean success)
   complete_boolean (&gcal_test_calendar_transport.remove_task, success);
 }
 
+static gboolean
+wait_timeout_cb (gpointer data)
+{
+  *(gboolean *) data = TRUE;
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+transport_has_pending_task (void)
+{
+  GcalTestCalendarTransport *transport = &gcal_test_calendar_transport;
+
+  return transport->create_task != NULL ||
+         transport->update_task != NULL ||
+         transport->remove_task != NULL ||
+         transport->lookup_task != NULL ||
+         transport->query_task != NULL ||
+         transport->identity_task != NULL;
+}
+
 void
 gcal_test_calendar_complete_lookup (const char *ics)
 {
@@ -284,9 +317,17 @@ gcal_test_calendar_complete_lookup (const char *ics)
   else
     g_task_return_new_error (task, E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_OBJECT_NOT_FOUND, "Event not found");
   /* Native projection runs on a worker. Complete this fixture operation before
-   * allowing callers to answer the next revision recheck. */
-  while (completion && !g_task_get_completed (completion))
-    g_main_context_iteration (NULL, TRUE);
+   * allowing callers to answer the next revision recheck, bounded so a callback
+   * that queues another transport task or stalls cannot spin indefinitely. */
+  if (completion && !g_task_get_completed (completion))
+    {
+      gboolean timed_out = FALSE;
+      guint timer = g_timeout_add_seconds (5, wait_timeout_cb, &timed_out);
+      while (!g_task_get_completed (completion) && !transport_has_pending_task () && !timed_out)
+        g_main_context_iteration (NULL, TRUE);
+      if (!timed_out)
+        g_source_remove (timer);
+    }
 }
 
 /* Completes the pending lookup the way an unreachable backend answers. */
@@ -296,7 +337,7 @@ gcal_test_calendar_fail_lookup (GQuark domain, gint code)
   g_autoptr (GTask) task = g_steal_pointer (&gcal_test_calendar_transport.lookup_task);
 
   g_assert_nonnull (task);
-  g_task_return_new_error (task, domain, code, "Calendar backend unreachable");
+  g_task_return_new_error (task, domain, code, "Calendar backend unreachable: https://calendar.example.org/dav?token=example-token-123&user=user@example.com");
 }
 
 void

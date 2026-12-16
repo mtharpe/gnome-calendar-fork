@@ -55,12 +55,19 @@ on_copy_email_cb (GSimpleAction *action,
                   gpointer       user_data)
 {
   GcalOrganizerRow *self = GCAL_ORGANIZER_ROW (user_data);
+  GdkDisplay *display;
+  GdkClipboard *clipboard;
+  g_autofree gchar *email = NULL;
 
-  GdkDisplay *display = gtk_widget_get_display (GTK_WIDGET (self));
-  GdkClipboard *clipboard = gdk_display_get_clipboard (display);
+  if (!self->organizer)
+    return;
 
-  g_autofree const gchar *email =
-    gcal_util_get_email_from_mailto_uri (gcal_event_organizer_get_uri (self->organizer));
+  email = gcal_util_get_email_from_mailto_uri (gcal_event_organizer_get_uri (self->organizer));
+  if (!email || !*email)
+    return;
+
+  display = gtk_widget_get_display (GTK_WIDGET (self));
+  clipboard = gdk_display_get_clipboard (display);
 
   gdk_clipboard_set_text (clipboard, email);
 }
@@ -82,17 +89,20 @@ static gchar*
 generate_subtitle (GcalOrganizerRow   *self,
                    GcalEventOrganizer *organizer)
 {
-  g_autofree const gchar *name_with_email = NULL;
-  g_autofree const gchar *email = NULL;
+  g_autofree gchar *email = NULL;
+  const char *name;
 
   if (organizer == NULL)
     return NULL;
 
   email = gcal_util_get_email_from_mailto_uri (gcal_event_organizer_get_uri (organizer));
-  const char *name = gcal_event_organizer_get_name (organizer);
-  name_with_email = name && *name ? g_strdup_printf ("%s (%s)", name, email) : g_strdup (email);
+  name = gcal_event_organizer_get_name (organizer);
+  if (name && *name && email && *email)
+    return g_strdup_printf ("%s (%s)", name, email);
+  if (name && *name)
+    return g_strdup (name);
 
-  return g_strdup (name_with_email);
+  return g_steal_pointer (&email);
 }
 
 
@@ -102,6 +112,9 @@ gcal_organizer_row_dispose (GObject *object)
   GcalOrganizerRow *self = GCAL_ORGANIZER_ROW (object);
 
   g_clear_pointer (&self->context_menu, gtk_widget_unparent);
+  g_clear_object (&self->organizer);
+
+  gtk_widget_dispose_template (GTK_WIDGET (self), GCAL_TYPE_ORGANIZER_ROW);
 
   G_OBJECT_CLASS (gcal_organizer_row_parent_class)->dispose (object);
 }
@@ -111,7 +124,6 @@ gcal_organizer_row_finalize (GObject *object)
 {
   GcalOrganizerRow *self = GCAL_ORGANIZER_ROW (object);
 
-  g_clear_object (&self->gesture_click);
   g_clear_object (&self->action_group);
 
   G_OBJECT_CLASS (gcal_organizer_row_parent_class)->finalize (object);
@@ -128,7 +140,7 @@ gcal_organizer_row_set_property (GObject      *object,
   switch (property_id)
     {
     case PROP_ORGANIZER:
-      self->organizer = g_value_get_object (value);
+      g_set_object (&self->organizer, g_value_get_object (value));
       break;
 
     default:

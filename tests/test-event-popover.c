@@ -8,6 +8,8 @@
 #include "gcal-event-popover.h"
 #include "gcal-event-widget.h"
 #include "gcal-event-reply.h"
+#include "gcal-inbox-button.h"
+#include "gcal-invitation-inbox.h"
 #include "gcal-series-test-backend.h"
 #include "gcal-stub-calendar.h"
 #include "gcal-timeline.h"
@@ -274,6 +276,9 @@ __wrap_adw_alert_dialog_choose_finish (AdwAlertDialog *dialog, GAsyncResult *res
 }
 
 /* A launch that fails the way a sandbox without a browser/portal does. */
+static gchar *launched_uri;
+static gboolean uri_launch_dismissed;
+
 void __real_gtk_uri_launcher_launch (GtkUriLauncher *, GtkWindow *, GCancellable *, GAsyncReadyCallback, gpointer);
 void
 __wrap_gtk_uri_launcher_launch (GtkUriLauncher      *launcher,
@@ -283,7 +288,14 @@ __wrap_gtk_uri_launcher_launch (GtkUriLauncher      *launcher,
                                 gpointer             data)
 {
   g_autoptr (GTask) task = g_task_new (launcher, cancellable, callback, data);
-  g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED, "No application is available");
+
+  g_free (launched_uri);
+  launched_uri = g_strdup (gtk_uri_launcher_get_uri (launcher));
+
+  if (uri_launch_dismissed)
+    g_task_return_new_error (task, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED, "Dismissed by user");
+  else
+    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED, "No application is available");
 }
 
 gboolean __real_gtk_uri_launcher_launch_finish (GtkUriLauncher *, GAsyncResult *, GError **);
@@ -449,10 +461,12 @@ setup (Fixture *f, gconstpointer unused)
   scope_parent_has_window = FALSE;
   g_clear_pointer (&toast_message, g_free);
   toast_window = NULL;
+  g_clear_pointer (&launched_uri, g_free);
+  uri_launch_dismissed = FALSE;
 }
 
 static void
-teardown (Fixture *f, gconstpointer unused)
+teardown_widgets (Fixture *f)
 {
   if (f->popover)
     gtk_widget_unparent (f->popover);
@@ -461,6 +475,12 @@ teardown (Fixture *f, gconstpointer unused)
   g_clear_object (&f->event);
   while (g_main_context_iteration (NULL, FALSE))
     ;
+}
+
+static void
+teardown (Fixture *f, gconstpointer unused)
+{
+  teardown_widgets (f);
   g_clear_object (&asked);
   g_clear_pointer (&presented, g_ptr_array_unref);
   g_clear_pointer (&presented_on, g_ptr_array_unref);
@@ -469,6 +489,8 @@ teardown (Fixture *f, gconstpointer unused)
   g_clear_object (&f->backend);
   g_clear_pointer (&toast_message, g_free);
   toast_window = NULL;
+  g_clear_pointer (&launched_uri, g_free);
+  uri_launch_dismissed = FALSE;
 }
 
 static void
@@ -668,7 +690,7 @@ expanded_height (guint people)
   gint natural = 0;
   /* The popover's content: what grows with the list, without the arrow and shadow. */
   gtk_widget_measure (gtk_popover_get_child (GTK_POPOVER (f.popover)), GTK_ORIENTATION_VERTICAL, -1, NULL, &natural, NULL, NULL);
-  teardown (&f, NULL);
+  teardown_widgets (&f);
   return natural;
 }
 
@@ -1214,6 +1236,96 @@ reply_accept_failure_does_not_toast (Fixture *f, gconstpointer unused)
   g_assert_null (toast_message);
 }
 
+static GtkWidget *find_by_buildable_id (GtkWidget *widget, const gchar *id);
+
+/* Declining and succeeding keeps the meeting suppressed until EDS delivers the
+ * updated component, and reopening a popover before EDS catches up already
+ * reflects the optimistic reply. */
+static void
+reply_optimistic_persists_until_reconciled (Fixture *f, gconstpointer unused)
+{
+  GcalTimeline *timeline = gcal_manager_get_timeline (test_manager);
+  GtkWidget *reopened;
+
+  build_invitation (f, INVITE ("NEEDS-ACTION"));
+  show (f);
+
+  click (f, "decline_button");
+  g_assert_true (gcal_timeline_event_is_pending_declined (timeline, f->event));
+
+  settle (f);
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  g_assert_true (gcal_timeline_event_is_pending_declined (timeline, f->event));
+  g_assert_cmpint (gcal_timeline_get_effective_reply (timeline, f->event), ==, GCAL_EVENT_ATTENDEE_PART_DECLINED);
+
+  /* A newly opened popover for the same (not-yet-refreshed) GcalEvent shows Declined. */
+  reopened = g_object_ref_sink (gcal_event_popover_new (f->event));
+  GtkWidget *decline_btn = find_by_buildable_id (reopened, "decline_button");
+  g_assert_nonnull (decline_btn);
+  g_assert_true (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (decline_btn)));
+  g_object_unref (reopened);
+}
+
+static GtkWidget *
+find_button_with_label (GtkWidget   *widget,
+                        const gchar *label)
+{
+  if (GTK_IS_BUTTON (widget) &&
+      g_strcmp0 (gtk_button_get_label (GTK_BUTTON (widget)), label) == 0)
+    return widget;
+
+  for (GtkWidget *w = gtk_widget_get_first_child (widget); w; w = gtk_widget_get_next_sibling (w))
+    {
+      GtkWidget *found = find_button_with_label (w, label);
+      if (found)
+        return found;
+    }
+
+  return NULL;
+}
+
+static void
+inbox_button_badge_and_inline_reply (Fixture *f, gconstpointer unused)
+{
+  GcalTimeline *timeline = gcal_manager_get_timeline (test_manager);
+  g_autoptr (GDateTime) now = g_date_time_new_utc (2026, 11, 19, 12, 0, 0);
+  g_autoptr (GListStore) store = g_list_store_new (GCAL_TYPE_EVENT);
+  g_autoptr (GcalInvitationInbox) inbox = NULL;
+  GtkWidget *button;
+  GtkWidget *badge;
+  GtkWidget *listbox;
+  GtkWidget *accept_btn;
+
+  build_invitation (f, INVITE ("NEEDS-ACTION"));
+  g_list_store_append (store, f->event);
+  inbox = gcal_invitation_inbox_new_for_model (G_LIST_MODEL (store), timeline, now);
+
+  button = g_object_ref_sink (gcal_inbox_button_new ());
+  gcal_inbox_button_set_inbox (GCAL_INBOX_BUTTON (button), inbox);
+
+  badge = find_by_buildable_id (button, "badge_label");
+  g_assert_nonnull (badge);
+  g_assert_true (gtk_widget_get_visible (badge));
+  g_assert_cmpstr (gtk_label_get_text (GTK_LABEL (badge)), ==, "1");
+
+  listbox = find_by_buildable_id (GTK_WIDGET (gtk_menu_button_get_popover (GTK_MENU_BUTTON (find_by_buildable_id (button, "menu_button")))),
+                                  "invitations_listbox");
+  g_assert_nonnull (listbox);
+  accept_btn = find_button_with_label (listbox, "Accept");
+  g_assert_nonnull (accept_btn);
+
+  g_signal_emit_by_name (accept_btn, "clicked");
+  /* Immediately disappears from the Inbox via optimistic reply. */
+  g_assert_cmpuint (gcal_invitation_inbox_get_pending_count (inbox), ==, 0);
+  g_assert_false (gtk_widget_get_visible (badge));
+
+  settle (f);
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  g_assert_cmpint (stored_reply (f, SERIES_KEY), ==, I_CAL_PARTSTAT_ACCEPTED);
+
+  g_object_unref (button);
+}
+
 static void
 alert_is (Fixture *f, const gchar *heading, const gchar *body)
 {
@@ -1516,6 +1628,88 @@ join_failure_is_reported (Fixture *f, gconstpointer unused)
   g_assert_cmpstr (adw_alert_dialog_get_heading (ADW_ALERT_DIALOG (asked)),
                    ==, "Could Not Open the Link");
   answer ("close");
+}
+
+static GtkWidget *
+find_button_with_icon (GtkWidget   *widget,
+                       const gchar *icon_name)
+{
+  if (GTK_IS_BUTTON (widget) &&
+      g_strcmp0 (gtk_button_get_icon_name (GTK_BUTTON (widget)), icon_name) == 0)
+    return widget;
+
+  for (GtkWidget *w = gtk_widget_get_first_child (widget); w; w = gtk_widget_get_next_sibling (w))
+    {
+      GtkWidget *found = find_button_with_icon (w, icon_name);
+      if (found)
+        return found;
+    }
+
+  return NULL;
+}
+
+static void
+map_button_escapes_location_uri (Fixture *f, gconstpointer unused)
+{
+  GtkWidget *map_button;
+
+  build (f, "LOCATION:123 Main St, Room #4 & Cafe\n");
+  show (f);
+
+  map_button = find_button_with_icon (child (f, "location_box"), "map-symbolic");
+  g_assert_nonnull (map_button);
+
+  g_signal_emit_by_name (map_button, "clicked");
+  while (g_main_context_iteration (NULL, FALSE))
+    ;
+
+  g_assert_nonnull (launched_uri);
+  g_assert_true (g_str_has_prefix (launched_uri, "maps:q="));
+  g_assert_true (g_uri_is_valid (launched_uri, G_URI_FLAGS_NONE, NULL));
+  g_assert_nonnull (strstr (launched_uri, "%20"));
+  g_assert_nonnull (strstr (launched_uri, "%23"));
+  g_assert_nonnull (strstr (launched_uri, "%26"));
+  if (asked)
+    answer ("close");
+}
+
+static void
+duplicate_location_join_row_deduplicated (Fixture *f, gconstpointer unused)
+{
+  GtkWidget *list;
+  guint count = 0;
+
+  build (f, "LOCATION:https://zoom.us/j/123456789\n"
+            "DESCRIPTION:Join at https://zoom.us/j/123456789\n");
+  show (f);
+
+  list = child (f, "meetings_listbox");
+  for (GtkWidget *row = gtk_widget_get_first_child (list); row; row = gtk_widget_get_next_sibling (row))
+    count++;
+
+  g_assert_cmpuint (count, ==, 1);
+}
+
+static void
+uri_launch_dismissed_shows_no_alert (Fixture *f, gconstpointer unused)
+{
+  GtkWidget *list;
+  GtkWidget *row;
+
+  uri_launch_dismissed = TRUE;
+  build (f, "DESCRIPTION:Join at https://zoom.us/j/123456789\n");
+  show (f);
+
+  list = child (f, "meetings_listbox");
+  row = gtk_widget_get_first_child (list);
+  g_assert_nonnull (row);
+  g_assert_null (asked);
+
+  g_signal_emit_by_name (row, "join-meeting", "https://zoom.us/j/123456789");
+  while (g_main_context_iteration (NULL, FALSE))
+    ;
+
+  g_assert_null (asked);
 }
 
 static GtkWidget *
@@ -1916,6 +2110,8 @@ main (int argc, char **argv)
   g_test_add ("/event-popover/reply-decline-failure-toasts-on-window", Fixture, NULL, setup, reply_decline_failure_toasts_on_window, teardown);
   g_test_add ("/event-popover/reply-decline-failure-clears-and-toasts", Fixture, NULL, setup, reply_decline_failure_clears_and_toasts, teardown);
   g_test_add ("/event-popover/reply-accept-failure-does-not-toast", Fixture, NULL, setup, reply_accept_failure_does_not_toast, teardown);
+  g_test_add ("/event-popover/reply-optimistic-persists-until-reconciled", Fixture, NULL, setup, reply_optimistic_persists_until_reconciled, teardown);
+  g_test_add ("/event-popover/inbox-button-badge-and-inline-reply", Fixture, NULL, setup, inbox_button_badge_and_inline_reply, teardown);
   g_test_add ("/event-popover/reply-failure-restores", Fixture, NULL, setup, reply_failure_restores, teardown);
   g_test_add ("/event-popover/reply-failure-restores-none", Fixture, NULL, setup, reply_failure_restores_none, teardown);
   g_test_add ("/event-popover/reply-partly-saved", Fixture, NULL, setup, reply_partly_saved, teardown);
@@ -1929,6 +2125,9 @@ main (int argc, char **argv)
   g_test_add ("/event-popover/location-markup-not-injected", Fixture, NULL, setup, location_markup_is_not_injected, teardown);
   g_test_add ("/event-popover/http-location-is-link", Fixture, NULL, setup, http_location_is_a_link, teardown);
   g_test_add ("/event-popover/join-failure-is-reported", Fixture, NULL, setup, join_failure_is_reported, teardown);
+  g_test_add ("/event-popover/map-button-escapes-location-uri", Fixture, NULL, setup, map_button_escapes_location_uri, teardown);
+  g_test_add ("/event-popover/duplicate-location-join-row-deduplicated", Fixture, NULL, setup, duplicate_location_join_row_deduplicated, teardown);
+  g_test_add ("/event-popover/uri-launch-dismissed-shows-no-alert", Fixture, NULL, setup, uri_launch_dismissed_shows_no_alert, teardown);
   g_test_add ("/event-popover/window-open-timer-ends-with-window", Fixture, GUINT_TO_POINTER (1), setup, window_open_timers_end_with_window, teardown);
   g_test_add ("/event-popover/window-overlapping-opens-end-with-window", Fixture, GUINT_TO_POINTER (2), setup, window_open_timers_end_with_window, teardown);
   g_test_add ("/event-popover/edge-left-stays-open", Fixture, &edge_left, setup, edge_popover_stays_open, teardown);

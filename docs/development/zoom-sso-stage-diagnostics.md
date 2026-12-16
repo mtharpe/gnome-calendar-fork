@@ -35,9 +35,25 @@ Emit only these allowlisted states and booleans:
 At timeout, record one pending-stage enum plus `confirmed`, `invoked`,
 `loading`, and `exact_target` booleans. The source's 30-second timer starts at
 Continue (`gcal-conference-web-flow.c`); a completed redirect away from the
-exact target clears it and re-enables Continue. A target load or script callback
-that remains pending without an accepted early identity leaves it armed. These
-markers would distinguish those paths without retaining provider data.
+exact target clears it and re-enables Continue. An early identity result that
+is not accepted is retried every 500 ms while the exact target document is
+still loading, so a page model that fills in after `DOMContentLoaded` is read
+even when the page holds `WEBKIT_LOAD_FINISHED` back. Only a script callback
+that stays pending, or a target load that never commits, leaves the timer
+armed. These markers would distinguish those paths without retaining provider
+data.
+
+## Fixed, 2026-12-07
+
+The one-shot early read was the gap: the probe ran once when the target
+document's DOM was ready, and an error there was retried only at
+`WEBKIT_LOAD_FINISHED`, which a page holding a subresource never sends. The
+flow now re-probes during the load. `conference-web-flow` covers it with
+`/profile-with-late-model` (the model arrives after DOM-ready while a
+subresource is held; the identity must still be returned) and
+`/profile-without-model` (nothing ever provides one; the flow's own timeout
+must still end it). The deadline stays the flow's single timer; no new
+provider call or write is added.
 
 Do not log URLs, hostnames, query strings, page text, JavaScript values,
 identifiers, email addresses, cookies, tokens, SQLite rows, error messages from

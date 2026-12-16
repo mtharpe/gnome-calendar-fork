@@ -22,6 +22,8 @@ template $GcalConferenceAccountPage: Adw.NavigationPage {
           }
 
           Gtk.Label name_label {
+            wrap: true;
+            justify: center;
             styles ["title-1"]
           }
 
@@ -51,6 +53,11 @@ template $GcalConferenceAccountPage: Adw.NavigationPage {
           Gtk.Button signin_cancel {
             label: _("Cancel");
             valign: center;
+            tooltip-text: _("Cancel sign-in");
+
+            accessibility {
+              label: _("Cancel sign-in");
+            }
           }
         }
       }
@@ -77,11 +84,16 @@ template $GcalConferenceAccountPage: Adw.NavigationPage {
             icon-name: "dialog-warning-symbolic";
             visible: false;
             styles ["warning"]
+
+            accessibility {
+              label: _("Needs attention");
+            }
           }
 
           [suffix]
           Gtk.Image {
             icon-name: "go-next-symbolic";
+            accessible-role: presentation;
           }
         }
       }

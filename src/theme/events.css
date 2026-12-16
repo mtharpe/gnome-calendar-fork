@@ -55,6 +55,44 @@ event.slanted-start widget.edge {
   background-color: transparent;
 }
 
+/* Unanswered invitation: hollow tinted pill with dashed colored border */
+event.invite-pending {
+  background-color: color-mix(in srgb, var(--event-bg-color) 6%, var(--view-bg-color));
+  border: 1.5px dashed var(--event-bg-color);
+}
+
+event.invite-pending widget.edge {
+  background-color: transparent;
+  min-width: 0;
+}
+
+/* Tentative ("Maybe") invitation: subtle diagonal hatch blended into view bg */
+event.invite-tentative {
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--event-bg-color) 28%, transparent) 0px,
+    color-mix(in srgb, var(--event-bg-color) 28%, transparent) 6px,
+    color-mix(in srgb, var(--event-bg-color) 10%, transparent) 6px,
+    color-mix(in srgb, var(--event-bg-color) 10%, transparent) 12px
+  );
+  background-color: var(--view-bg-color);
+}
+
+/* Declined invitation (when shown): muted appearance + strikethrough title */
+event.invite-declined {
+  background-color: color-mix(in srgb, var(--event-bg-color) 8%, var(--view-bg-color));
+  color: color-mix(in srgb, var(--view-fg-color) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--event-bg-color) 35%, transparent);
+}
+
+event.invite-declined widget.edge {
+  background-color: color-mix(in srgb, var(--event-bg-color) 30%, transparent);
+}
+
+event.invite-declined inscription {
+  text-decoration-line: line-through;
+}
+
 weekgrid event {
   margin: 1px;
 }

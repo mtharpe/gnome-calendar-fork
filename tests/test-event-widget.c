@@ -191,6 +191,160 @@ month_row_does_not_remeasure_events (void)
   gtk_window_destroy (GTK_WINDOW (window));
 }
 
+static GcalEvent *
+make_event_from_ics (const gchar *ics)
+{
+  g_autoptr (ECalComponent) component = e_cal_component_new_from_string (ics);
+  g_autoptr (GcalCalendar) calendar = gcal_stub_calendar_new (NULL, NULL);
+
+  g_assert_nonnull (component);
+  g_assert_nonnull (calendar);
+  return gcal_event_new (calendar, component, NULL);
+}
+
+static void
+event_widget_tooltip_utf8_location_and_rtl_12h (void)
+{
+  /* Multibyte UTF-8 URL: 31 chars (<= 35) but 37 bytes (> 35). Must not crash
+   * or truncate prematurely, and must remain valid UTF-8. */
+  g_autoptr (GcalEvent) short_utf8 = make_event_from_ics (
+    "BEGIN:VEVENT\nUID:utf8-short@example\nDTSTAMP:20261101T000000Z\n"
+    "DTSTART:20261120T100500Z\nDTEND:20261120T112000Z\n"
+    "SUMMARY:Cafe\nLOCATION:https://example.org/caf\xc3\xa9-\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\nEND:VEVENT\n");
+  g_autoptr (GcalEvent) long_utf8 = make_event_from_ics (
+    "BEGIN:VEVENT\nUID:utf8-long@example\nDTSTAMP:20261101T000000Z\n"
+    "DTSTART:20261120T100500Z\nDTEND:20261120T112000Z\n"
+    "SUMMARY:Long Cafe\nLOCATION:https://example.org/caf\xc3\xa9-room-with-very-long-name-\xc3\xa9\xc3\xa9\nEND:VEVENT\n");
+  GtkWidget *widget = g_object_ref_sink (gcal_event_widget_new (short_utf8));
+  g_autofree gchar *markup = gcal_event_widget_dup_tooltip_markup (GCAL_EVENT_WIDGET (widget), GCAL_TIME_FORMAT_24H);
+
+  g_assert_nonnull (markup);
+  g_assert_true (g_utf8_validate (markup, -1, NULL));
+  g_assert_nonnull (strstr (markup, "https://example.org/caf\xc3\xa9-\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9"));
+  g_clear_pointer (&markup, g_free);
+
+  gcal_event_widget_set_event (GCAL_EVENT_WIDGET (widget), long_utf8);
+  markup = gcal_event_widget_dup_tooltip_markup (GCAL_EVENT_WIDGET (widget), GCAL_TIME_FORMAT_24H);
+  g_assert_nonnull (markup);
+  g_assert_true (g_utf8_validate (markup, -1, NULL));
+  g_assert_nonnull (strstr (markup, "\xe2\x80\xa6"));
+  g_clear_pointer (&markup, g_free);
+
+  /* RTL 12-hour tooltip must format %I:%M (hour:minute), not %M:%I. */
+  {
+    g_autoptr (GDateTime) local_start = g_date_time_to_local (gcal_event_get_date_start (short_utf8));
+    g_autofree gchar *expected_hm = g_date_time_format (local_start, "%I:%M");
+    g_autofree gchar *wrong_mh = g_date_time_format (local_start, "%M:%I");
+
+    gtk_widget_set_direction (widget, GTK_TEXT_DIR_RTL);
+    gcal_event_widget_set_event (GCAL_EVENT_WIDGET (widget), short_utf8);
+
+    markup = gcal_event_widget_dup_tooltip_markup (GCAL_EVENT_WIDGET (widget), GCAL_TIME_FORMAT_12H);
+    g_assert_nonnull (markup);
+    g_assert_nonnull (strstr (markup, expected_hm));
+    if (g_strcmp0 (expected_hm, wrong_mh) != 0)
+      g_assert_null (strstr (markup, wrong_mh));
+  }
+
+  g_object_unref (widget);
+}
+
+static void
+month_row_get_cell_at_x_clamps_bounds (void)
+{
+  g_autoptr (GcalEventWidgetPool) pool = gcal_event_widget_pool_new ();
+  GtkWidget *window = gtk_window_new ();
+  GtkWidget *row = gcal_month_view_row_new (pool);
+  gint width;
+
+  /* Unallocated row (width == 0) must return NULL safely. */
+  g_assert_null (gcal_month_view_row_get_cell_at_x (GCAL_MONTH_VIEW_ROW (row), 0.0));
+
+  gtk_window_set_child (GTK_WINDOW (window), row);
+  gtk_window_set_default_size (GTK_WINDOW (window), 700, 120);
+  gtk_window_present (GTK_WINDOW (window));
+  gtk_test_widget_wait_for_draw (row);
+
+  width = gtk_widget_get_width (row);
+  g_assert_cmpint (width, >, 0);
+  g_assert_null (gcal_month_view_row_get_cell_at_x (GCAL_MONTH_VIEW_ROW (row), -1.0));
+  g_assert_null (gcal_month_view_row_get_cell_at_x (GCAL_MONTH_VIEW_ROW (row), (gdouble) width));
+  g_assert_nonnull (gcal_month_view_row_get_cell_at_x (GCAL_MONTH_VIEW_ROW (row), (gdouble) width - 0.5));
+
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static GcalEvent *
+make_invite_event (const gchar *organizer,
+                   const gchar *partstat)
+{
+  g_autoptr (ESource) source = e_source_new_with_uid ("work-cal", NULL, NULL);
+  g_autoptr (GcalCalendar) calendar = NULL;
+  g_autoptr (ECalComponent) component = NULL;
+  g_autofree gchar *ics = g_strdup_printf (
+    "BEGIN:VEVENT\nUID:rsvp@example\nDTSTAMP:20261101T000000Z\n"
+    "DTSTART:20261120T100000Z\nDTEND:20261120T110000Z\nSUMMARY:Design Review\n"
+    "ORGANIZER:mailto:%s\n"
+    "ATTENDEE;PARTSTAT=%s;RSVP=TRUE:mailto:me@work.example\n"
+    "END:VEVENT\n",
+    organizer, partstat);
+
+  e_source_authentication_set_user (e_source_get_extension (source, E_SOURCE_EXTENSION_AUTHENTICATION),
+                                    "me@work.example");
+  calendar = g_initable_new (GCAL_TYPE_STUB_CALENDAR, NULL, NULL, "source", source, NULL);
+  component = e_cal_component_new_from_string (ics);
+  g_assert_nonnull (calendar);
+  g_assert_nonnull (component);
+  return gcal_event_new (calendar, component, NULL);
+}
+
+static void
+event_widget_invitation_css_classes (void)
+{
+  g_autoptr (GcalEvent) pending = make_invite_event ("boss@work.example", "NEEDS-ACTION");
+  g_autoptr (GcalEvent) tentative = make_invite_event ("boss@work.example", "TENTATIVE");
+  g_autoptr (GcalEvent) accepted = make_invite_event ("boss@work.example", "ACCEPTED");
+  g_autoptr (GcalEvent) declined = make_invite_event ("boss@work.example", "DECLINED");
+  g_autoptr (GcalEvent) own_event = make_invite_event ("me@work.example", "NEEDS-ACTION");
+  GtkWidget *widget = g_object_ref_sink (gcal_event_widget_new (pending));
+  g_autofree gchar *tooltip = NULL;
+
+  g_assert_true (gtk_widget_has_css_class (widget, "invite-pending"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-tentative"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-declined"));
+  tooltip = gcal_event_widget_dup_tooltip_markup (GCAL_EVENT_WIDGET (widget), GCAL_TIME_FORMAT_24H);
+  g_assert_nonnull (strstr (tooltip, "Awaiting your response"));
+  g_clear_pointer (&tooltip, g_free);
+
+  gcal_event_widget_set_event (GCAL_EVENT_WIDGET (widget), tentative);
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-pending"));
+  g_assert_true (gtk_widget_has_css_class (widget, "invite-tentative"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-declined"));
+  tooltip = gcal_event_widget_dup_tooltip_markup (GCAL_EVENT_WIDGET (widget), GCAL_TIME_FORMAT_24H);
+  g_assert_nonnull (strstr (tooltip, "Maybe"));
+  g_clear_pointer (&tooltip, g_free);
+
+  gcal_event_widget_set_event (GCAL_EVENT_WIDGET (widget), accepted);
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-pending"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-tentative"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-declined"));
+
+  gcal_event_widget_set_event (GCAL_EVENT_WIDGET (widget), declined);
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-pending"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-tentative"));
+  g_assert_true (gtk_widget_has_css_class (widget, "invite-declined"));
+  tooltip = gcal_event_widget_dup_tooltip_markup (GCAL_EVENT_WIDGET (widget), GCAL_TIME_FORMAT_24H);
+  g_assert_nonnull (strstr (tooltip, "Declined"));
+  g_clear_pointer (&tooltip, g_free);
+
+  gcal_event_widget_set_event (GCAL_EVENT_WIDGET (widget), own_event);
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-pending"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-tentative"));
+  g_assert_false (gtk_widget_has_css_class (widget, "invite-declined"));
+
+  g_object_unref (widget);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -210,6 +364,9 @@ main (int argc, char **argv)
   g_test_add_func ("/event-widget/fading-label-releases-text", fading_label_releases_its_text);
   g_test_add_func ("/event-widget/tooltip-is-lazy", event_tooltip_is_built_lazily);
   g_test_add_func ("/event-widget/month-row-no-remeasure", month_row_does_not_remeasure_events);
+  g_test_add_func ("/event-widget/tooltip-utf8-location-and-rtl-12h", event_widget_tooltip_utf8_location_and_rtl_12h);
+  g_test_add_func ("/event-widget/month-row-get-cell-at-x-bounds", month_row_get_cell_at_x_clamps_bounds);
+  g_test_add_func ("/event-widget/invitation-css-classes", event_widget_invitation_css_classes);
 
   status = g_test_run ();
   g_application_set_default (NULL);

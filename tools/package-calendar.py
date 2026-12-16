@@ -64,8 +64,13 @@ def main():
         }
         (staging / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n")
         shutil.copyfile(ROOT / "docs/development/custom-calendar.md", staging / "CONFERENCING.md")
+        readme_heading = (
+            "GNOME Calendar development preview with integrated reminder snooze"
+            if args.app_id.endswith(".Devel")
+            else "GNOME Calendar with integrated reminder snooze"
+        )
         (staging / "README.txt").write_text(
-            "GNOME Calendar development preview with integrated reminder snooze\n\n"
+            f"{readme_heading}\n\n"
             "Zoom and Google Meet lifecycle checks passed; see CONFERENCING.md for provider availability and restrictions.\n"
             "Read CONFERENCING.md for setup, current restrictions, and validation status.\n"
             "The reminder extension supports GNOME Shell 50 and 51.\n\n"

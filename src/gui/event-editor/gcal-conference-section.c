@@ -416,6 +416,7 @@ dispose (GObject *object)
   g_clear_object (&self->event);
   g_clear_object (&self->target);
   g_clear_object (&self->labels);
+  gtk_widget_dispose_template (GTK_WIDGET (self), GCAL_TYPE_CONFERENCE_SECTION);
   G_OBJECT_CLASS (gcal_conference_section_parent_class)->dispose (object);
 }
 static void

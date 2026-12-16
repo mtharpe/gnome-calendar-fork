@@ -43,4 +43,6 @@ while [ ! -S "$XDG_RUNTIME_DIR/broadway38.socket" ]; do
     attempt=$((attempt + 1))
     sleep 0.05
 done
-sh "$source_root/tools/run-test-bus.sh" meson test -C "$build_root" --no-rebuild --print-errorlogs "$@"
+# The "wayland" suite needs a real GTK backend and aborts under Broadway: the
+# wayland-popover job runs it (tools/ci/wayland-tests.txt), not this script.
+sh "$source_root/tools/run-test-bus.sh" meson test -C "$build_root" --no-rebuild --print-errorlogs --no-suite wayland "$@"

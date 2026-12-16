@@ -8,6 +8,7 @@
     <file compressed="true">gcal-event-editor-dialog.ui</file>
     <file compressed="true">gcal-conference-section.ui</file>
     <file compressed="true">gcal-multi-choice.ui</file>
+    <file compressed="true">gcal-notes-row.ui</file>
     <file compressed="true">gcal-notes-section.ui</file>
     <file compressed="true">gcal-reminders-section.ui</file>
     <file compressed="true">gcal-schedule-section.ui</file>

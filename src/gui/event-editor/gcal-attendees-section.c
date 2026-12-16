@@ -199,6 +199,8 @@ gcal_attendees_section_event_set_cb (GcalEventEditorSection *section,
   g_ptr_array_set_size (self->emails, 0);
   self->dirty = FALSE;
   gtk_editable_set_text (GTK_EDITABLE (self->email_entry), "");
+  gtk_widget_remove_css_class (GTK_WIDGET (self->email_entry), "error");
+  adw_preferences_group_set_description (ADW_PREFERENCES_GROUP (self), _("Invitations are sent when you save the event."));
 
   if (event)
     {

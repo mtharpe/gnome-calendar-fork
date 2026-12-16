@@ -399,6 +399,11 @@ __wrap_g_date_time_unref (GDateTime *datetime)
   __real_g_date_time_unref (datetime);
 }
 
+/* The query the provider hands its timeline for the last search. */
+static gchar *last_filter;
+
+static gboolean wait_for_filter_containing (const gchar *needle);
+
 static void
 on_search_reply (GObject      *source,
                  GAsyncResult *result,
@@ -432,6 +437,7 @@ run_subscribed_search (void)
   g_assert_true (gcal_shell_search_provider_dbus_export (provider, connection, PROVIDER_PATH, &error));
   g_assert_no_error (error);
 
+  g_clear_pointer (&last_filter, g_free);
   g_dbus_connection_call (connection,
                           g_dbus_connection_get_unique_name (connection),
                           PROVIDER_PATH,
@@ -446,12 +452,7 @@ run_subscribed_search (void)
                           NULL);
 
   /* Let the pending search reach the provider before the timeline completes. */
-  deadline = g_get_monotonic_time () + 100 * G_TIME_SPAN_MILLISECOND;
-  while (g_get_monotonic_time () < deadline)
-    {
-      g_main_context_iteration (NULL, FALSE);
-      g_usleep (1000);
-    }
+  g_assert_true (wait_for_filter_containing ("doctor"));
 
   /* Adding the first calendar makes the timeline complete; a subscribed
    * provider then answers the pending search. */
@@ -471,9 +472,6 @@ run_subscribed_search (void)
 
   gcal_shell_search_provider_dbus_unexport (provider, connection, PROVIDER_PATH);
 }
-
-/* The query the provider hands its timeline for the last search. */
-static gchar *last_filter;
 
 void __real_gcal_timeline_set_filter (GcalTimeline *timeline, const gchar *filter);
 void
@@ -853,6 +851,7 @@ on_metas_reply (GObject      *source,
   g_autoptr (GVariant) reply = NULL;
 
   reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
+  g_assert_no_error (error);
   metas_reply_received = reply != NULL;
 }
 
@@ -987,13 +986,16 @@ run_stale_metas (void)
       g_usleep (1000);
     }
 
-  /* The stale result is left out; the live one is described. */
+  /* The stale result is left out; the live one is described without trailing ". ". */
   g_assert_true (stale_metas_done);
   metas = g_variant_get_child_value (stale_metas_reply, 0);
   g_assert_cmpuint (g_variant_n_children (metas), ==, 1);
   first = g_variant_get_child_value (metas, 0);
   g_assert_true (g_variant_lookup (first, "id", "&s", &id));
   g_assert_cmpstr (id, ==, results[1]);
+  const gchar *description = NULL;
+  g_assert_true (g_variant_lookup (first, "description", "&s", &description));
+  g_assert_false (g_str_has_suffix (description, ". "));
   g_clear_pointer (&stale_metas_reply, g_variant_unref);
 
   gcal_shell_search_provider_dbus_unexport (provider, connection, PROVIDER_PATH);
@@ -1056,6 +1058,7 @@ run_provider_lifetime (void)
   g_assert_true (gcal_shell_search_provider_dbus_export (provider, connection, PROVIDER_PATH, &error));
   g_assert_no_error (error);
 
+  g_clear_pointer (&last_filter, g_free);
   g_dbus_connection_call (connection,
                           g_dbus_connection_get_unique_name (connection),
                           PROVIDER_PATH,
@@ -1068,12 +1071,7 @@ run_provider_lifetime (void)
                           NULL,
                           on_pending_reply,
                           NULL);
-  deadline = g_get_monotonic_time () + 200 * G_TIME_SPAN_MILLISECOND;
-  while (g_get_monotonic_time () < deadline)
-    {
-      g_main_context_iteration (NULL, FALSE);
-      g_usleep (1000);
-    }
+  g_assert_true (wait_for_filter_containing ("doctor"));
   g_assert_false (pending_reply_received);
 
   gcal_shell_search_provider_dbus_unexport (provider, connection, PROVIDER_PATH);
@@ -1121,6 +1119,57 @@ provider_is_subscribed_to_its_timeline (void)
   g_test_trap_assert_passed ();
 }
 
+static void
+run_empty_term_and_already_complete (void)
+{
+  g_autoptr (GDBusConnection) connection = NULL;
+  g_autoptr (GcalShellSearchProvider) provider = NULL;
+  g_autoptr (GcalCalendar) calendar = NULL;
+  g_autoptr (GError) error = NULL;
+  const gchar *empty_term[] = { "", NULL };
+  const gchar *query_terms[] = { "doctor", NULL };
+  SearchReply empty_reply = { 0, };
+  SearchReply complete_reply = { 0, };
+
+  provider = gcal_shell_search_provider_new ();
+  connection = g_bus_get_sync (G_BUS_TYPE_SESSION, NULL, &error);
+  g_assert_no_error (error);
+  g_assert_true (gcal_shell_search_provider_dbus_export (provider, connection, PROVIDER_PATH, &error));
+  g_assert_no_error (error);
+
+  /* A single empty string term must be rejected immediately without setting a filter. */
+  g_clear_pointer (&last_filter, g_free);
+  send_search (connection, "GetInitialResultSet", empty_term, &empty_reply);
+  g_assert_true (wait_for_flag (&empty_reply.received));
+  g_assert_true (empty_reply.ok);
+  g_assert_cmpuint (empty_reply.n_results, ==, 0);
+  g_assert_null (last_filter);
+
+  /* Complete the timeline before searching: the search must complete immediately. */
+  calendar = gcal_stub_calendar_new (NULL, &error);
+  g_assert_no_error (error);
+  g_signal_emit_by_name (test_manager, "calendar-added", calendar);
+
+  send_search (connection, "GetInitialResultSet", query_terms, &complete_reply);
+  g_assert_true (wait_for_flag (&complete_reply.received));
+  g_assert_true (complete_reply.ok);
+
+  gcal_shell_search_provider_dbus_unexport (provider, connection, PROVIDER_PATH);
+}
+
+static void
+empty_term_and_already_complete_search (void)
+{
+  if (g_test_subprocess ())
+    {
+      run_empty_term_and_already_complete ();
+      return;
+    }
+
+  g_test_trap_subprocess (NULL, 15 * G_TIME_SPAN_SECOND, G_TEST_SUBPROCESS_DEFAULT);
+  g_test_trap_assert_passed ();
+}
+
 int
 main (int argc,
       char **argv)
@@ -1143,6 +1192,7 @@ main (int argc,
   g_test_add_func ("/shell-search-provider/search-escapes-quotes", search_escapes_quotes);
   g_test_add_func ("/shell-search-provider/superseded-search-is-answered", superseded_search_is_answered);
   g_test_add_func ("/shell-search-provider/empty-search-is-answered", empty_search_is_answered);
+  g_test_add_func ("/shell-search-provider/empty-term-and-already-complete", empty_term_and_already_complete_search);
 
   return g_test_run ();
 }

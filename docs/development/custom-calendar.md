@@ -137,7 +137,7 @@ Zoom and workstation Calendar strategies.
 
 ## Build and review (CI and the Sprite)
 
-Nothing builds or tests on the development machine. GitHub Actions is the official
+Nothing builds or tests on the development machine. CircleCI is the official
 check (see below), and the Fly.io Sprite `gnome-calendar` is for debugging and quick
 rebuilds (`tools/sprite/README.md`). Both run the same `build.sh`:
 
@@ -152,7 +152,7 @@ checks use private Xvfb. No real desktop display, user bus, credentials or
 calendars are used by the tests. `tools/container-flatpak.sh` (which every SDK build and
 test command goes through), `tools/run-release-sdk-tests.sh` and `tools/package-calendar.py`
 keep a guard that refuses to run outside a container or CI: `CALENDAR_CI=1` (set by the
-workflows and `tools/sprite/run.sh`) satisfies it.
+CircleCI jobs and `tools/sprite/run.sh`) satisfies it.
 
 The build's test step (`tools/run-build-sdk-tests.sh`) judges the suite the same
 way CI does: `tools/ci/check-test-results.py` accepts the failures listed in
@@ -179,56 +179,72 @@ Do not restore a pre-split backup after remote split work has begun: it omits th
 new calendar UID, independently created conference and unfinished action receipts.
 Reconcile the current journal and its exact remote objects instead.
 
-## GitHub Actions
+## CircleCI
 
-Since #37, and by the user's decision of 2026-11-29, the private GitHub repository
-builds and tests on its own runners, and that is the official check:
+Since #37, and by the user's decision of 2026-11-29, the private GitHub
+repository builds and tests in CircleCI (`.circleci/config.yml`), and that is
+the official check:
 
-- `.github/workflows/tests.yml` runs the development and release (assertions on)
-  SDK test suites on every push to `main` and every pull request. It fails only
-  on failures that are not listed in `tools/ci/known-failures.txt`; edit that
-  file, with the reason, when a known failure is fixed or a new one is accepted.
-  Each profile must also run at least the number of tests in
-  `tools/ci/min-tests.txt` (74 today), so a test that drops out of the build fails
-  the run; raise it when tests are added. It counts every result (ok, known
-  failures and skips). A test may skip only when it is named in
-  `tools/ci/expected-skips.txt` (today `conference-web-flow` and
-  `conference-zoom-web`, which skip without a Flatpak portal); any other skip fails
-  as `UNEXPECTED SKIP`, so a test that quietly starts skipping cannot pass. The
-  suite is baselined in UTC with tzdata installed (the tooling step links
-  `/etc/localtime` to UTC), so whoever adds or removes tests also updates
-  `min-tests.txt`. `./build.sh` uses the same three files, and
-  `tools/ci/test-check-test-results.py` self-tests the checker in the Tests run.
-- `.github/workflows/release.yml` builds the public (`io.github.mtharpe.gnome_calendar`)
-  and development (`io.github.mtharpe.gnome_calendar.Devel`) bundles and attaches them
-  to a GitHub Release when a `v*` tag is pushed (a tag with a hyphen is a
-  pre-release), or from a manual run with a `tag` input. Download and install by
-  hand with the bundled `install.sh`. A release is published only for a commit
-  that is on `main` (a manual run must be started from `main`) and only after the
-  Tests workflow, called from the same run, passed for that commit. The tag must
-  also be new, or already point at the built commit with no release yet
-  (`tools/ci/check-release-tag.sh`, run early and again just before publishing):
-  a dispatch naming a tag that points elsewhere, or that already has a release,
-  fails before any build. Tests called from Release are never cancelled by a
-  newer run; a push to `ci/**` still cancels an older Tests run on the same ref.
-- The scripts keep their container checks. The workflows (and the Sprite scripts)
-  set `CALENDAR_CI=1`, which skips those checks, including the one in
+- The pipeline runs on every push and pull request: `ci-self-tests` runs the
+  Python CI and packaging self-tests, `sdk-tests` builds the development profile
+  with meson in a Fedora container and runs the SDK test suite headless
+  (`tools/ci/run-sdk-tests-container.sh`), and `wayland-tests` runs the meson
+  `wayland` suite. Release bundles are built on `main` only (below), with
+  `./build.sh --disable-tests`, because `sdk-tests` has already run the suite for
+  that commit. The SDK step fails only on failures that are not listed in
+  `tools/ci/known-failures.txt`; edit that file, with the reason, when a known
+  failure is fixed or a new one is accepted. The suite must also run exactly
+  the number of tests in `tools/ci/min-tests.txt` (76; the SDK step passes
+  `--exact`), so a test that drops out of the build fails the run and so does a
+  test added without raising the number. It counts every result (ok, known failures, exclusions and skips).
+  The tests in the meson `wayland` suite (`tools/ci/wayland-tests.txt`) are not
+  run and not counted there (`tools/run-sdk-tests.sh` passes `--no-suite wayland`).
+  A test that can never pass in the SDK job and is not a bug (`calendar-package`)
+  is in `tools/ci/permanent-exclusions.txt` as `name: reason`; the checker
+  rejects an entry without a reason. `known-failures.txt` is empty except for
+  `date-time-chooser`, whose reason and removal condition are recorded there;
+  never add to it to hide a new failure.
+  A test may skip only when it is named in `tools/ci/expected-skips.txt` (today
+  `conference-web-flow` and `conference-zoom-web`, which skip without a Flatpak
+  portal); any other skip fails as `UNEXPECTED SKIP`, so a test that quietly
+  starts skipping cannot pass. The suite is baselined in UTC with tzdata
+  installed (the tooling step links `/etc/localtime` to UTC), so whoever adds or
+  removes tests also updates `min-tests.txt`. `./build.sh` uses the same three
+  files, and `tools/ci/test-check-test-results.py` self-tests the checker in the
+  pipeline.
+- On `main` only, after `sdk-tests` and `wayland-tests`, `build-flatpaks` builds the public
+  (`io.github.mtharpe.gnome_calendar`) and development
+  (`io.github.mtharpe.gnome_calendar.Devel`) bundles; `publish-github-release`
+  attaches them to a GitHub Release (tag `build-YYYYMMDD-<shortsha>`, or the
+  `v*` tag passed as the release tag), and `publish-flatpak-repo` publishes the
+  GPG-signed OSTree repository to GitHub Pages so `flatpak update` and GNOME
+  Software can upgrade installs. Download and install by hand with the bundled
+  `install.sh`. A release is published only after the pipeline passed for that
+  commit, and `tools/ci/publish-circleci-release.py` refuses a tag that already
+  points at another commit (`tools/ci/check-release-tag.sh` is the standalone
+  form of that check). A push to `ci/**` never publishes.
+- The scripts keep their container checks. The CircleCI jobs (and the Sprite
+  scripts) set `CALENDAR_CI=1`, which skips those checks, including the one in
   `tools/package-calendar.py`, and keeps flatpak-builder output on the terminal
   instead of `builder.log`; `CALENDAR_BUILD_DEPS_ONLY=1` makes `build.sh`
   stop after the dependency build that the test jobs need.
-- The `wayland-popover` job in `tests.yml` runs `event-popover` natively under a
-  headless weston and a headless mutter (it aborts under the SDK's Broadway
-  backend on GTK 4.24). Its exit code alone would hide a case that skips, so for
+- The `wayland-tests` job in `.circleci/config.yml` runs the meson `wayland`
+  suite (`event-popover`, `week-view-scroll` and
+  `attendee-summary-row`, listed in `tools/ci/wayland-tests.txt`) natively under a
+  headless weston and a headless mutter (they abort under the SDK's Broadway
+  backend on GTK 4.24). Add a GTK test that needs a real backend to the suite in
+  `tests/meson.build` (`suite: 'wayland'`) and to that list; the job expects
+  exactly the listed number of tests. Its exit code alone would hide a case that skips, so for
   each compositor `tools/ci/check-tap-cases.py` also reads the binary's TAP
   output and fails on any skipped, TODO or failed case, on a run shorter than its
-  plan, or on fewer than 53 cases (raise `--min-cases` in the job when cases are
-  added). The job runs without `--privileged`; the SDK and release jobs keep it
-  for bwrap.
+  plan, or on fewer cases than the `g_test_add*()` calls in the test's source
+  (`--cases-from-source`, so no number is kept by hand). The job runs without `--privileged`;
+  `build-flatpaks` keeps it for bwrap.
 
 ### Bumping the Fedora image
 
-All three Fedora containers (`sdk-tests` and `wayland-popover` in `tests.yml`,
-`build` in `release.yml`) use `fedora:45` pinned by digest, so an upstream image
+All Fedora containers in `.circleci/config.yml` (`sdk-tests`, `wayland-tests`
+and `build-flatpaks`) use `fedora:45` pinned by digest, so an upstream image
 update cannot change what gates a release without a commit. To bump it, read the
 current digest of the multi-arch index:
 
@@ -237,8 +253,11 @@ skopeo inspect --raw docker://docker.io/library/fedora:45 | sha256sum
 # or: docker buildx imagetools inspect fedora:45   (the "Digest:" line)
 ```
 
-replace the `sha256:` value in all three places with the same digest, and push
-on a branch: the Tests run on that branch must pass (SDK and wayland-popover)
-before it is merged. A new Fedora release (`fedora:46`) is a bigger change: the
-SDK job depends on Fedora's flatpak-builder version. To roll back, revert the
-bump commit.
+then run `python3 tools/ci/fedora-digest.py <sha256:digest>` to rewrite all
+three `FEDORA_IMAGE` lines in `.circleci/config.yml` together (`ci-self-tests`
+runs `tools/ci/test-fedora-digest.py`, which fails if they ever disagree). Push on
+a branch: the pipeline there must pass `ci-self-tests`, `sdk-tests` and
+`wayland-tests` before it is merged (`build-flatpaks` runs only on `main`, after
+those three). A new Fedora release (`fedora:46`) is a bigger change: `sdk-tests`
+is a native meson/ninja build, while Fedora's flatpak-builder version matters
+only to `build-flatpaks`, on `main`. To roll back, revert the bump commit.

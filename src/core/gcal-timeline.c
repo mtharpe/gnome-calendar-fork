@@ -34,6 +34,19 @@
 
 #include <libedataserver/libedataserver.h>
 
+/* Safety timeout (seconds) for a confirmed optimistic reply in case EDS never
+ * emits an updated object (e.g. a server silently rejects or reverts). */
+#define PENDING_REPLY_SAFETY_TIMEOUT_SECONDS 60
+
+typedef struct
+{
+  GcalTimeline              *timeline;
+  gchar                     *uid;
+  GcalEventAttendeePartStat  reply;
+  gboolean                   confirmed;
+  guint                      timeout_id;
+} PendingReply;
+
 struct _GcalTimeline
 {
   GObject             parent_instance;
@@ -51,8 +64,8 @@ struct _GcalTimeline
   gboolean            expand_recurrences;
   gboolean            hide_declined;
 
-  /* Event UIDs hidden while their decline is written to EDS. */
-  GHashTable         *pending_declines;
+  /* Composite or series UID -> PendingReply*, reflected until EDS catches up. */
+  GHashTable         *pending_replies;
 
   /* GcalCalendar* -> gchar**, resolved once per calendar. */
   GHashTable         *my_addresses;
@@ -77,7 +90,56 @@ enum
   N_PROPS
 };
 
+enum
+{
+  PENDING_REPLIES_CHANGED,
+  NUM_SIGNALS
+};
+
 static GParamSpec *properties [N_PROPS] = { NULL, };
+static guint signals [NUM_SIGNALS] = { 0, };
+
+static void
+pending_reply_free (PendingReply *pending)
+{
+  if (!pending)
+    return;
+
+  g_clear_handle_id (&pending->timeout_id, g_source_remove);
+  g_clear_pointer (&pending->uid, g_free);
+  g_free (pending);
+}
+
+static PendingReply *
+lookup_pending_reply_for_event (GcalTimeline *self,
+                                GcalEvent    *event)
+{
+  const gchar *event_uid;
+  PendingReply *exact;
+  GHashTableIter iter;
+  const gchar *uid;
+  PendingReply *pending;
+
+  if (!self->pending_replies || g_hash_table_size (self->pending_replies) == 0)
+    return NULL;
+
+  event_uid = gcal_event_get_uid (event);
+  if (event_uid)
+    {
+      exact = g_hash_table_lookup (self->pending_replies, event_uid);
+      if (exact)
+        return exact;
+    }
+
+  g_hash_table_iter_init (&iter, self->pending_replies);
+  while (g_hash_table_iter_next (&iter, (gpointer *) &uid, (gpointer *) &pending))
+    {
+      if (gcal_event_uid_matches (event, uid))
+        return pending;
+    }
+
+  return NULL;
+}
 
 /*
  * SubscriberData
@@ -112,10 +174,20 @@ event_in_subscriber_range_func (gpointer item,
 
   g_assert (GCAL_IS_EVENT (item));
 
-  if (data->timeline->hide_declined &&
-      (gcal_timeline_event_is_declined (data->timeline, item) ||
-       gcal_timeline_event_is_pending_declined (data->timeline, item)))
-    return FALSE;
+  if (data->timeline->hide_declined)
+    {
+      PendingReply *pending = lookup_pending_reply_for_event (data->timeline, item);
+
+      if (pending)
+        {
+          if (pending->reply == GCAL_EVENT_ATTENDEE_PART_DECLINED)
+            return FALSE;
+        }
+      else if (gcal_timeline_event_is_declined (data->timeline, item))
+        {
+          return FALSE;
+        }
+    }
 
   if (!data->range)
     return FALSE;
@@ -517,6 +589,255 @@ gcal_timeline_event_is_declined (GcalTimeline *self,
   return gcal_event_is_declined (event, (const gchar * const *) timeline_peek_addresses (self, event));
 }
 
+static gboolean
+pending_reply_has_landed (GcalTimeline *self,
+                          PendingReply *pending)
+{
+  guint n_items;
+  guint matched = 0;
+
+  if (!self->events_model)
+    return FALSE;
+
+  n_items = g_list_model_get_n_items (self->events_model);
+  for (guint i = 0; i < n_items; i++)
+    {
+      g_autoptr (GcalEvent) event = g_list_model_get_item (self->events_model, i);
+
+      if (!gcal_event_uid_matches (event, pending->uid))
+        continue;
+
+      matched++;
+      if (gcal_event_get_my_reply (event, (const gchar * const *) timeline_peek_addresses (self, event)) != pending->reply)
+        return FALSE;
+    }
+
+  return matched > 0;
+}
+
+static void
+reconcile_confirmed_pending_replies (GcalTimeline *self)
+{
+  GHashTableIter iter;
+  PendingReply *pending;
+  gboolean removed = FALSE;
+
+  if (!self->pending_replies || g_hash_table_size (self->pending_replies) == 0)
+    return;
+
+  g_hash_table_iter_init (&iter, self->pending_replies);
+  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &pending))
+    {
+      if (pending->confirmed && pending_reply_has_landed (self, pending))
+        {
+          g_hash_table_iter_remove (&iter);
+          removed = TRUE;
+        }
+    }
+
+  if (removed)
+    {
+      refilter_subscribers (self);
+      g_signal_emit (self, signals[PENDING_REPLIES_CHANGED], 0);
+    }
+}
+
+static gboolean
+on_pending_reply_timeout_cb (gpointer user_data)
+{
+  PendingReply *pending = user_data;
+  GcalTimeline *self = pending->timeline;
+
+  pending->timeout_id = 0;
+  if (g_hash_table_remove (self->pending_replies, pending->uid))
+    {
+      refilter_subscribers (self);
+      g_signal_emit (self, signals[PENDING_REPLIES_CHANGED], 0);
+    }
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+on_events_model_items_changed_cb (GListModel   *model,
+                                  guint         position,
+                                  guint         removed,
+                                  guint         added,
+                                  GcalTimeline *self)
+{
+  if (added > 0)
+    reconcile_confirmed_pending_replies (self);
+}
+
+/**
+ * gcal_timeline_set_pending_reply:
+ * @self: a #GcalTimeline
+ * @uid: a composite event UID, or the rid-less series form of one
+ * @reply: the optimistic #GcalEventAttendeePartStat being saved
+ *
+ * Records an optimistic reply for events matching @uid until EDS confirms and
+ * delivers the updated component, or until removed on failure.
+ */
+void
+gcal_timeline_set_pending_reply (GcalTimeline              *self,
+                                 const gchar               *uid,
+                                 GcalEventAttendeePartStat  reply)
+{
+  PendingReply *existing;
+  PendingReply *pending;
+
+  g_return_if_fail (GCAL_IS_TIMELINE (self));
+
+  if (!uid || !*uid)
+    return;
+
+  existing = g_hash_table_lookup (self->pending_replies, uid);
+  if (existing && existing->reply == reply && !existing->confirmed)
+    return;
+
+  pending = g_new0 (PendingReply, 1);
+  pending->timeline = self;
+  pending->uid = g_strdup (uid);
+  pending->reply = reply;
+  pending->confirmed = FALSE;
+
+  g_hash_table_replace (self->pending_replies, g_strdup (uid), pending);
+  refilter_subscribers (self);
+  g_signal_emit (self, signals[PENDING_REPLIES_CHANGED], 0);
+}
+
+/**
+ * gcal_timeline_confirm_pending_reply:
+ * @self: a #GcalTimeline
+ * @uid: a UID previously passed to gcal_timeline_set_pending_reply()
+ *
+ * Marks the optimistic reply for @uid as saved to EDS. The optimistic state
+ * remains active until the calendar monitor delivers the matching updated
+ * component (or a generous safety timeout expires), preventing flicker.
+ */
+void
+gcal_timeline_confirm_pending_reply (GcalTimeline *self,
+                                     const gchar  *uid)
+{
+  PendingReply *pending;
+
+  g_return_if_fail (GCAL_IS_TIMELINE (self));
+
+  if (!uid || !*uid)
+    return;
+
+  pending = g_hash_table_lookup (self->pending_replies, uid);
+  if (!pending)
+    return;
+
+  pending->confirmed = TRUE;
+
+  if (pending_reply_has_landed (self, pending))
+    {
+      g_hash_table_remove (self->pending_replies, uid);
+      refilter_subscribers (self);
+      g_signal_emit (self, signals[PENDING_REPLIES_CHANGED], 0);
+      return;
+    }
+
+  g_clear_handle_id (&pending->timeout_id, g_source_remove);
+  pending->timeout_id = g_timeout_add_seconds (PENDING_REPLY_SAFETY_TIMEOUT_SECONDS,
+                                               on_pending_reply_timeout_cb,
+                                               pending);
+}
+
+/**
+ * gcal_timeline_remove_pending_reply:
+ * @self: a #GcalTimeline
+ * @uid: a UID previously passed to gcal_timeline_set_pending_reply()
+ *
+ * Removes an optimistic reply (e.g. when saving failed or was cancelled) and
+ * notifies subscribers and listeners immediately.
+ */
+void
+gcal_timeline_remove_pending_reply (GcalTimeline *self,
+                                    const gchar  *uid)
+{
+  g_return_if_fail (GCAL_IS_TIMELINE (self));
+
+  if (!uid || !*uid)
+    return;
+
+  if (!g_hash_table_remove (self->pending_replies, uid))
+    return;
+
+  refilter_subscribers (self);
+  g_signal_emit (self, signals[PENDING_REPLIES_CHANGED], 0);
+}
+
+/**
+ * gcal_timeline_get_effective_reply:
+ * @self: a #GcalTimeline
+ * @event: a #GcalEvent
+ *
+ * Returns the user's effective participation status for @event, preferring any
+ * active optimistic reply over the component's stored PARTSTAT.
+ */
+GcalEventAttendeePartStat
+gcal_timeline_get_effective_reply (GcalTimeline *self,
+                                   GcalEvent    *event)
+{
+  PendingReply *pending;
+
+  g_return_val_if_fail (GCAL_IS_TIMELINE (self), GCAL_EVENT_ATTENDEE_PART_NONE);
+  g_return_val_if_fail (GCAL_IS_EVENT (event), GCAL_EVENT_ATTENDEE_PART_NONE);
+
+  pending = lookup_pending_reply_for_event (self, event);
+  if (pending)
+    return pending->reply;
+
+  return gcal_event_get_my_reply (event, (const gchar * const *) timeline_peek_addresses (self, event));
+}
+
+/**
+ * gcal_timeline_get_event_rsvp_status:
+ * @self: a #GcalTimeline
+ * @event: a #GcalEvent
+ *
+ * Returns the user's effective RSVP status for a received invitation (where
+ * @event has an organizer who is not the user and lists the user as an
+ * attendee), or %GCAL_EVENT_ATTENDEE_PART_NONE otherwise.
+ */
+GcalEventAttendeePartStat
+gcal_timeline_get_event_rsvp_status (GcalTimeline *self,
+                                     GcalEvent    *event)
+{
+  const gchar * const *addresses;
+  ICalComponent *component;
+  ICalProperty *organizer;
+  gboolean is_organizer;
+
+  g_return_val_if_fail (GCAL_IS_TIMELINE (self), GCAL_EVENT_ATTENDEE_PART_NONE);
+  g_return_val_if_fail (GCAL_IS_EVENT (event), GCAL_EVENT_ATTENDEE_PART_NONE);
+
+  addresses = (const gchar * const *) timeline_peek_addresses (self, event);
+  if (!addresses || !*addresses)
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  component = e_cal_component_get_icalcomponent (gcal_event_get_component (event));
+  if (!component)
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  organizer = i_cal_component_get_first_property (component, I_CAL_ORGANIZER_PROPERTY);
+  if (!organizer)
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  is_organizer = gcal_address_is_mine (i_cal_property_get_organizer (organizer), addresses);
+  g_object_unref (organizer);
+  if (is_organizer)
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  if (!gcal_event_has_my_attendee (event, addresses))
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  return gcal_timeline_get_effective_reply (self, event);
+}
+
 /**
  * gcal_timeline_add_pending_decline:
  * @self: a #GcalTimeline
@@ -525,22 +846,12 @@ gcal_timeline_event_is_declined (GcalTimeline *self,
  * Suppresses the events matching @uid until the decline is written to EDS.
  * A rid-less series UID suppresses every occurrence; an instance UID suppresses
  * that occurrence only. Only effective while hiding declined events is on.
- *
- * Subscribers are refiltered; adding the same UID twice changes nothing.
  */
 void
 gcal_timeline_add_pending_decline (GcalTimeline *self,
                                    const gchar  *uid)
 {
-  g_return_if_fail (GCAL_IS_TIMELINE (self));
-
-  if (!uid || !*uid)
-    return;
-
-  if (!g_hash_table_add (self->pending_declines, g_strdup (uid)))
-    return;
-
-  refilter_subscribers (self);
+  gcal_timeline_set_pending_reply (self, uid, GCAL_EVENT_ATTENDEE_PART_DECLINED);
 }
 
 /**
@@ -548,22 +859,13 @@ gcal_timeline_add_pending_decline (GcalTimeline *self,
  * @self: a #GcalTimeline
  * @uid: a UID previously passed to gcal_timeline_add_pending_decline()
  *
- * Stops suppressing the events matching @uid. Subscribers are refiltered;
- * removing a UID that is not pending changes nothing.
+ * Stops suppressing the events matching @uid.
  */
 void
 gcal_timeline_remove_pending_decline (GcalTimeline *self,
                                       const gchar  *uid)
 {
-  g_return_if_fail (GCAL_IS_TIMELINE (self));
-
-  if (!uid || !*uid)
-    return;
-
-  if (!g_hash_table_remove (self->pending_declines, uid))
-    return;
-
-  refilter_subscribers (self);
+  gcal_timeline_remove_pending_reply (self, uid);
 }
 
 /**
@@ -581,8 +883,7 @@ gboolean
 gcal_timeline_event_is_pending_declined (GcalTimeline *self,
                                          GcalEvent    *event)
 {
-  GHashTableIter iter;
-  const gchar *uid;
+  PendingReply *pending;
 
   g_return_val_if_fail (GCAL_IS_TIMELINE (self), FALSE);
   g_return_val_if_fail (GCAL_IS_EVENT (event), FALSE);
@@ -590,14 +891,25 @@ gcal_timeline_event_is_pending_declined (GcalTimeline *self,
   if (!self->hide_declined)
     return FALSE;
 
-  g_hash_table_iter_init (&iter, self->pending_declines);
-  while (g_hash_table_iter_next (&iter, (gpointer *) &uid, NULL))
-    {
-      if (gcal_event_uid_matches (event, uid))
-        return TRUE;
-    }
+  pending = lookup_pending_reply_for_event (self, event);
+  return pending && pending->reply == GCAL_EVENT_ATTENDEE_PART_DECLINED;
+}
 
-  return FALSE;
+/**
+ * gcal_timeline_get_events_model:
+ * @self: a #GcalTimeline
+ *
+ * Returns the unfiltered flattened #GListModel of #GcalEvent objects across
+ * all calendars attached to @self.
+ *
+ * Returns: (transfer none): a #GListModel
+ */
+GListModel *
+gcal_timeline_get_events_model (GcalTimeline *self)
+{
+  g_return_val_if_fail (GCAL_IS_TIMELINE (self), NULL);
+
+  return self->events_model;
 }
 
 /**
@@ -731,13 +1043,17 @@ gcal_timeline_finalize (GObject *object)
 
   g_clear_handle_id (&self->update_range_idle_id, g_source_remove);
 
+  if (self->events_model)
+    g_signal_handlers_disconnect_by_func (self->events_model, on_events_model_items_changed_cb, self);
+
   g_clear_pointer (&self->calendars, g_hash_table_destroy);
   g_clear_pointer (&self->subscribers, g_hash_table_destroy);
   g_clear_pointer (&self->my_addresses, g_hash_table_destroy);
-  g_clear_pointer (&self->pending_declines, g_hash_table_destroy);
+  g_clear_pointer (&self->pending_replies, g_hash_table_destroy);
 
   g_clear_pointer (&self->augmented_range, gcal_range_unref);
   g_clear_pointer (&self->range, gcal_range_unref);
+  g_clear_pointer (&self->filter, g_free);
 
   /* The flatten model holds the store; release it first. */
   g_clear_object (&self->events_model);
@@ -858,6 +1174,21 @@ gcal_timeline_class_init (GcalTimelineClass *klass)
                                                          G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
 
   g_object_class_install_properties (object_class, N_PROPS, properties);
+
+  /**
+   * GcalTimeline::pending-replies-changed:
+   *
+   * Emitted when an optimistic invitation reply is added, confirmed, reconciled,
+   * or rolled back.
+   */
+  signals[PENDING_REPLIES_CHANGED] = g_signal_new ("pending-replies-changed",
+                                                   GCAL_TYPE_TIMELINE,
+                                                   G_SIGNAL_RUN_LAST,
+                                                   0,
+                                                   NULL, NULL,
+                                                   NULL,
+                                                   G_TYPE_NONE,
+                                                   0);
 }
 
 static void
@@ -870,10 +1201,11 @@ gcal_timeline_init (GcalTimeline *self)
   self->calendars = g_hash_table_new_full (NULL, NULL, NULL, g_object_unref);
   self->subscribers = g_hash_table_new_full (NULL, NULL, g_object_unref, (GDestroyNotify) subscriber_data_free);
   self->my_addresses = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) g_strfreev);
-  self->pending_declines = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  self->pending_replies = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, (GDestroyNotify) pending_reply_free);
 
   self->calendar_monitors = g_list_store_new (GCAL_TYPE_CALENDAR_MONITOR);
   self->events_model = G_LIST_MODEL (gtk_flatten_list_model_new (g_object_ref (G_LIST_MODEL (self->calendar_monitors))));
+  g_signal_connect (self->events_model, "items-changed", G_CALLBACK (on_events_model_items_changed_cb), self);
 }
 
 /**
@@ -940,9 +1272,12 @@ gcal_timeline_add_calendar (GcalTimeline *self,
                           "calendar", calendar,
                           "expand-recurrences", self->expand_recurrences,
                           NULL);
-  g_signal_connect (monitor, "notify::complete", G_CALLBACK (on_calendar_monitor_completed_cb), self);
+  g_signal_connect_object (monitor, "notify::complete", G_CALLBACK (on_calendar_monitor_completed_cb), self, 0);
   g_hash_table_insert (self->calendars, calendar, g_object_ref (monitor));
   g_list_store_append (self->calendar_monitors, monitor);
+
+  if (self->filter)
+    gcal_calendar_monitor_set_filter (monitor, self->filter);
 
   if (self->augmented_range)
     gcal_calendar_monitor_set_range (monitor, self->augmented_range);
@@ -972,6 +1307,8 @@ gcal_timeline_remove_calendar (GcalTimeline *self,
       guint position = 0;
 
       GCAL_TRACE_MSG ("Removing calendar '%s' from timeline %p", gcal_calendar_get_name (calendar), self);
+
+      g_signal_handlers_disconnect_by_func (calendar_monitor, on_calendar_monitor_completed_cb, self);
 
       if (g_list_store_find (self->calendar_monitors, calendar_monitor, &position))
         g_list_store_remove (self->calendar_monitors, position);

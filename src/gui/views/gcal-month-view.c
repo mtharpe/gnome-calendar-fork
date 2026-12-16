@@ -58,6 +58,7 @@ struct _GcalMonthView
   GtkEventController *motion_controller;
 
   GPtrArray          *week_rows;
+  GListModel         *model;
 
   GcalEventWidgetPool *event_widget_pool;
 
@@ -133,7 +134,8 @@ allocate_overflow_popover (GcalMonthView *self,
   gint popover_x2;
   gint popover_y2;
 
-  g_assert (self->overflow.relative_to != NULL);
+  if (!self->overflow.relative_to)
+    return;
 
   header_height = gtk_widget_get_height (self->header);
 
@@ -286,7 +288,7 @@ move_bottom_row_to_top (GcalMonthView *self)
   g_assert (first_row_range_start != NULL);
 
   new_range = gcal_range_new_take (g_date_time_add_weeks (first_row_range_start, -1),
-                                   g_date_time_ref (first_row_range_start),
+                                   first_row_range_start,
                                    GCAL_RANGE_DEFAULT);
 
 #ifdef GCAL_ENABLE_TRACE
@@ -317,7 +319,7 @@ move_top_row_to_bottom (GcalMonthView *self)
   last_row_range_end = gcal_range_get_end (last_row_range);
   g_assert (last_row_range_end != NULL);
 
-  new_range = gcal_range_new_take (g_date_time_ref (last_row_range_end),
+  new_range = gcal_range_new_take (last_row_range_end,
                                    g_date_time_add_weeks (last_row_range_end, 1),
                                    GCAL_RANGE_DEFAULT);
 
@@ -1086,7 +1088,8 @@ on_drop_target_drop_cb (GtkDropTarget *drop_target,
   event = gcal_event_widget_get_event (event_widget);
 
   hovered_cell = get_month_cell_at_position (self, x, y);
-  g_assert (GCAL_IS_MONTH_CELL (hovered_cell));
+  if (!GCAL_IS_MONTH_CELL (hovered_cell))
+    GCAL_RETURN (FALSE);
 
   target_date = gcal_month_cell_get_date (GCAL_MONTH_CELL (hovered_cell));
 
@@ -1141,8 +1144,8 @@ on_motion_controller_motion_cb (GtkEventControllerMotion *motion_controller,
 
   day_cell = gcal_month_view_row_get_cell_at_x (GCAL_MONTH_VIEW_ROW (row), x);
 
-  g_assert (day_cell != NULL);
-  g_assert (GCAL_IS_MONTH_CELL (day_cell));
+  if (!GCAL_IS_MONTH_CELL (day_cell))
+    GCAL_RETURN ();
 
   gcal_clear_date_time (&self->selection.end);
   self->selection.end = g_date_time_ref (gcal_month_cell_get_date (GCAL_MONTH_CELL (day_cell)));
@@ -1173,7 +1176,7 @@ on_month_row_cell_activated_cb (GcalMonthViewRow *row,
 
   GCAL_ENTRY;
 
-  self->selection.end = g_date_time_ref (gcal_month_cell_get_date (cell));
+  g_set_date_time (&self->selection.end, gcal_month_cell_get_date (cell));
 
   selection_start = self->selection.start ?: self->selection.end;
   selection_end = self->selection.end;
@@ -1364,9 +1367,13 @@ static void
 on_scroll_controller_scroll_end_cb (GtkEventControllerScroll *scroll_controller,
                                     GcalMonthView            *self)
 {
+  GdkEvent *event;
+
   GCAL_ENTRY;
 
-  snap_to_top_row (self);
+  event = gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (scroll_controller));
+  if (event)
+    snap_to_top_row (self);
 
   GCAL_EXIT;
 }
@@ -1408,8 +1415,13 @@ on_scroll_controller_decelerate_cb (GtkEventControllerScroll *scroll_controller,
   gdouble row_height;
   gdouble duration;
   gint grid_height;
+  GdkEvent *event;
 
   GCAL_ENTRY;
+
+  event = gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (scroll_controller));
+  if (!event)
+    GCAL_RETURN ();
 
   /* XXX: I don't understand, but this just feels better */
   velocity_y /= 2.0;
@@ -1527,12 +1539,22 @@ on_settings_month_view_n_week_rows_changed_cb (GSettings     *settings,
           g_signal_connect (row, "event-activated", G_CALLBACK (on_event_widget_activated_cb), self);
           g_signal_connect (row, "cell-activated", G_CALLBACK (on_month_row_cell_activated_cb), self);
           g_signal_connect (row, "show-overflow", G_CALLBACK (on_month_row_show_overflow_cb), self);
+          if (self->model)
+            gcal_month_view_row_set_model (GCAL_MONTH_VIEW_ROW (row), self->model);
           gtk_widget_insert_before (row, GTK_WIDGET (self), self->header);
           g_ptr_array_add (self->week_rows, row);
         }
     }
   else
     {
+      if (self->overflow.row)
+        {
+          gcal_month_popover_popdown (GCAL_MONTH_POPOVER (self->overflow.popover));
+          gtk_widget_set_visible (self->overflow.popover, FALSE);
+          self->overflow.row = NULL;
+          self->overflow.relative_to = NULL;
+        }
+
       g_ptr_array_set_size (self->week_rows, N_TOTAL_ROWS (self));
     }
 
@@ -1583,6 +1605,8 @@ gcal_month_view_set_model (GcalTimelineSubscriber *subscriber,
   GCAL_ENTRY;
 
   self = GCAL_MONTH_VIEW (subscriber);
+
+  g_set_object (&self->model, model);
 
   for (guint i = 0; i < self->week_rows->len; i++)
     {
@@ -2127,6 +2151,7 @@ gcal_month_view_dispose (GObject *object)
   g_clear_object (&self->kinetic_scroll_animation);
   g_clear_object (&self->row_offset_animation);
 
+  g_clear_object (&self->model);
   g_clear_pointer (&self->overflow.popover, gtk_widget_unparent);
   g_clear_pointer (&self->header, gtk_widget_unparent);
   g_clear_pointer (&self->week_rows, g_ptr_array_unref);

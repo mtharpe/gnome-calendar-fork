@@ -19,15 +19,18 @@ typedef struct
   gboolean result_cancelled, confirmed;
   GcalConferenceError result_reason;
   GCancellable *internal;
-  guint timeout, timeout_seconds;
+  GSource *timeout_source, *early_retry_source;
+  guint timeout_seconds;
   gulong cancelled;
   gboolean interactive, mutating, invoked, done, page_world;
-  gboolean target_committed, load_finished, early_attempted;
+  gboolean target_committed, load_finished, allow_loopback;
+  gint loopback_port;
   guint generation;
 } FlowRun;
 G_DEFINE_FINAL_TYPE (GcalConferenceWebFlow, gcal_conference_web_flow, G_TYPE_OBJECT)
 static void start_timeout (GTask *task);
 static void probe_early (GTask *task);
+static void schedule_early_retry (GTask *task);
 static void
 finalize (GObject *object)
 {
@@ -51,8 +54,19 @@ gcal_conference_web_flow_new (GcalConferenceWebSessions *sessions)
   return self;
 }
 static void
+clear_source (GSource **source)
+{
+  if (*source)
+    {
+      g_source_destroy (*source);
+      g_clear_pointer (source, g_source_unref);
+    }
+}
+static void
 run_free (FlowRun *run)
 {
+  clear_source (&run->timeout_source);
+  clear_source (&run->early_retry_source);
   g_clear_object (&run->view);
   g_clear_object (&run->window);
   g_clear_object (&run->internal);
@@ -101,7 +115,8 @@ finish (GTask *task, char *json, gboolean cancelled, GcalConferenceError reason)
   run->result_json = json;
   run->result_cancelled = cancelled;
   run->result_reason = reason;
-  g_clear_handle_id (&run->timeout, g_source_remove);
+  clear_source (&run->timeout_source);
+  clear_source (&run->early_retry_source);
   if (run->cancelled)
     {
       g_cancellable_disconnect (g_task_get_cancellable (task), run->cancelled);
@@ -155,7 +170,7 @@ static gboolean
 timed_out (gpointer data)
 {
   FlowRun *run = g_task_get_task_data (data);
-  run->timeout = 0;
+  clear_source (&run->timeout_source);
   finish (data, NULL, FALSE, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE);
   return G_SOURCE_REMOVE;
 }
@@ -163,11 +178,11 @@ static void
 start_timeout (GTask *task)
 {
   FlowRun *run = g_task_get_task_data (task);
-  g_clear_handle_id (&run->timeout, g_source_remove);
+  clear_source (&run->timeout_source);
   GSource *source = g_timeout_source_new_seconds (run->timeout_seconds);
   g_source_set_callback (source, timed_out, g_object_ref (task), g_object_unref);
-  run->timeout = g_source_attach (source, g_task_get_context (task));
-  g_source_unref (source);
+  g_source_attach (source, g_task_get_context (task));
+  run->timeout_source = source;
 }
 static gboolean
 closed (GtkWindow *window, GTask *task)
@@ -176,22 +191,30 @@ closed (GtkWindow *window, GTask *task)
   return TRUE;
 }
 static gboolean
-allowed_uri (const char *text, gboolean allow_fragment)
+allowed_uri (const char *text, gboolean allow_fragment, gboolean allow_loopback, gint pinned_port)
 {
   g_autoptr (GUri) uri = text ? g_uri_parse (text, G_URI_FLAGS_NONE, NULL) : NULL;
-  return uri && g_uri_get_host (uri) && !g_uri_get_userinfo (uri) && (allow_fragment || !g_uri_get_fragment (uri)) &&
-         (g_strcmp0 (g_uri_get_scheme (uri), "https") == 0 ||
-          (g_strcmp0 (g_uri_get_scheme (uri), "http") == 0 && g_strcmp0 (g_uri_get_host (uri), "127.0.0.1") == 0));
+  const char *host = uri ? g_uri_get_host (uri) : NULL;
+  const char *scheme = uri ? g_uri_get_scheme (uri) : NULL;
+  if (!uri || !host || !*host || g_uri_get_userinfo (uri) || (!allow_fragment && g_uri_get_fragment (uri)))
+    return FALSE;
+  if (g_strcmp0 (scheme, "https") == 0)
+    return TRUE;
+  if (allow_loopback && g_strcmp0 (scheme, "http") == 0 && g_strcmp0 (host, "127.0.0.1") == 0)
+    return pinned_port < 0 || g_uri_get_port (uri) == pinned_port;
+  return FALSE;
 }
 static gboolean
 policy (WebKitWebView *view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, GTask *task)
 {
+  FlowRun *run = g_task_get_task_data (task);
   if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION || type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION)
     {
       WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action (WEBKIT_NAVIGATION_POLICY_DECISION (decision));
       const char *uri = webkit_uri_request_get_uri (webkit_navigation_action_get_request (action));
       /* Never launch an external app, file or browser from a website flow. */
-      if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION || !allowed_uri (uri, TRUE))
+      if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION ||
+          !allowed_uri (uri, TRUE, run->allow_loopback, run->loopback_port))
         {
           webkit_policy_decision_ignore (decision);
           return TRUE;
@@ -227,22 +250,50 @@ on_script (GObject *source, GAsyncResult *result, gpointer data)
     return;
   g_autofree char *text = value && jsc_value_is_string (value) ? jsc_value_to_string (value) : NULL;
   g_autoptr (JsonParser) parser = json_parser_new ();
+  JsonNode *root = NULL;
   gboolean valid = text && strlen (text) <= 1024 * 1024 && json_parser_load_from_data (parser, text, -1, NULL) &&
-                   JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)) &&
+                   (root = json_parser_get_root (parser)) != NULL && JSON_NODE_HOLDS_OBJECT (root) &&
                    !g_strcmp0 (webkit_web_view_get_uri (run->view), run->uri);
   /* A profile can be ready before a slow image or enterprise resource ends
-   * the page load. Accept an early identity, but keep waiting on early errors:
-   * the profile model may still be filling in or navigating to SSO. */
-  if (early && (!valid || json_object_has_member (json_node_get_object (json_parser_get_root (parser)), "error")))
+   * the page load. Accept an early identity, but retry an early error: the
+   * profile model may still be filling in, and the page may withhold
+   * WEBKIT_LOAD_FINISHED behind a subresource it holds open. */
+  if (early && (!valid || json_object_has_member (json_node_get_object (root), "error")))
     {
       run->invoked = FALSE;
       finish_loaded (task);
+      if (!run->done && !run->invoked && !run->load_finished)
+        schedule_early_retry (task);
       return;
     }
   if (!valid)
     finish (task, NULL, FALSE, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE);
   else
     finish (task, g_steal_pointer (&text), FALSE, 0);
+}
+/* The early read can precede the page's own model, so an early error is not
+ * final while the exact target document is still loading. Retry it there: the
+ * page's load-finished event is not guaranteed (a held subresource), and the
+ * flow's own timer bounds these retries. */
+static gboolean
+retry_early_probe (gpointer data)
+{
+  GTask *task = data;
+  FlowRun *run = g_task_get_task_data (task);
+  clear_source (&run->early_retry_source);
+  probe_early (task);
+  return G_SOURCE_REMOVE;
+}
+static void
+schedule_early_retry (GTask *task)
+{
+  FlowRun *run = g_task_get_task_data (task);
+  if (run->early_retry_source)
+    return;
+  GSource *source = g_timeout_source_new (500);
+  g_source_set_callback (source, retry_early_probe, g_object_ref (task), g_object_unref);
+  g_source_attach (source, g_task_get_context (task));
+  run->early_retry_source = source;
 }
 static void
 invoke_script (GTask *task, gboolean early)
@@ -258,8 +309,6 @@ invoke_script (GTask *task, gboolean early)
   call->generation = run->generation;
   call->early = early;
   run->invoked = TRUE;
-  if (early)
-    run->early_attempted = TRUE;
   webkit_web_view_call_async_javascript_function (run->view, script ? script : run->script, -1, NULL,
                                                   run->page_world ? NULL : "calendar-provider", NULL,
                                                   run->internal, on_script, call);
@@ -269,7 +318,7 @@ probe_early (GTask *task)
 {
   FlowRun *run = g_task_get_task_data (task);
   if (run->done || !run->interactive || !run->page_world || run->mutating ||
-      !run->confirmed || !run->target_committed || run->invoked || run->early_attempted ||
+      !run->confirmed || !run->target_committed || run->invoked ||
       g_strcmp0 (webkit_web_view_get_uri (run->view), run->uri))
     return;
   guint status = response_status (run->view);
@@ -285,8 +334,8 @@ reset_continue (GTask *task)
   run->confirmed = FALSE;
   run->target_committed = FALSE;
   run->load_finished = FALSE;
-  run->early_attempted = FALSE;
-  g_clear_handle_id (&run->timeout, g_source_remove);
+  clear_source (&run->early_retry_source);
+  clear_source (&run->timeout_source);
   gtk_widget_set_sensitive (run->continue_button, TRUE);
 }
 static void
@@ -322,7 +371,7 @@ loaded (WebKitWebView *view, WebKitLoadEvent event, GTask *task)
     {
       run->target_committed = FALSE;
       run->load_finished = FALSE;
-      run->early_attempted = FALSE;
+      clear_source (&run->early_retry_source);
       if (run->interactive && run->page_world && !run->mutating)
         {
           run->generation++;
@@ -339,6 +388,7 @@ loaded (WebKitWebView *view, WebKitLoadEvent event, GTask *task)
   if (event != WEBKIT_LOAD_FINISHED)
     return;
   run->load_finished = TRUE;
+  clear_source (&run->early_retry_source);
   if (run->interactive && run->confirmed && g_strcmp0 (webkit_web_view_get_uri (view), run->uri))
     {
       reset_continue (task);
@@ -377,7 +427,7 @@ run_flow_async (GcalConferenceWebFlow *self, gboolean page_world, const char *uu
       g_object_unref (task);
       return;
     }
-  if (!allowed_uri (uri, FALSE) || !script || !*script || (interactive && mutating) || !timeout_seconds || timeout_seconds > 600)
+  if (!allowed_uri (uri, FALSE, TRUE, -1) || !script || !*script || (interactive && mutating) || !timeout_seconds || timeout_seconds > 600)
     {
       g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_INELIGIBLE, "Invalid conference website flow");
       g_object_unref (task);
@@ -398,6 +448,11 @@ run_flow_async (GcalConferenceWebFlow *self, gboolean page_world, const char *uu
   run->mutating = mutating;
   run->page_world = page_world;
   run->timeout_seconds = timeout_seconds;
+  g_autoptr (GUri) target_uri = g_uri_parse (uri, G_URI_FLAGS_NONE, NULL);
+  run->allow_loopback = target_uri && g_strcmp0 (g_uri_get_scheme (target_uri), "http") == 0 &&
+                        g_strcmp0 (g_uri_get_host (target_uri), "127.0.0.1") == 0 &&
+                        g_uri_get_port (target_uri) > 0;
+  run->loopback_port = run->allow_loopback ? g_uri_get_port (target_uri) : -1;
   run->internal = g_cancellable_new ();
   g_task_set_task_data (task, run, (GDestroyNotify) run_free);
   /* Keep WebKit's normal compositing policy. Modern sign-in pages use view

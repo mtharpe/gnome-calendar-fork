@@ -158,20 +158,28 @@ login_proxy_acquired_cb (GObject      *source,
                          GAsyncResult *res,
                          gpointer      user_data)
 {
-  GcalClock *self;
-  GError *error;
+  GWeakRef *weak_self = user_data;
+  g_autoptr (GcalClock) self = NULL;
+  g_autoptr (GDBusProxy) proxy = NULL;
+  g_autoptr (GError) error = NULL;
 
-  self = GCAL_CLOCK (user_data);
-  error = NULL;
-
-  self->proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
+  proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
+  self = g_weak_ref_get (weak_self);
+  g_weak_ref_clear (weak_self);
+  g_free (weak_self);
 
   if (error)
     {
-      g_warning ("Error acquiring logind DBus proxy: %s", error->message);
-      g_clear_error (&error);
+      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_warning ("Error acquiring logind DBus proxy: %s", error->message);
       return;
     }
+
+  if (!self)
+    return;
+
+  g_clear_object (&self->proxy);
+  self->proxy = g_steal_pointer (&proxy);
 
   g_signal_connect_object (self->proxy,
                            "g-signal",
@@ -255,8 +263,13 @@ gcal_clock_class_init (GcalClockClass *klass)
 static void
 gcal_clock_init (GcalClock *self)
 {
+  GWeakRef *weak_self;
+
   self->current = g_date_time_new_now_local ();
   self->cancellable = g_cancellable_new ();
+
+  weak_self = g_new (GWeakRef, 1);
+  g_weak_ref_init (weak_self, self);
 
   g_dbus_proxy_new_for_bus (G_BUS_TYPE_SYSTEM,
                             G_DBUS_PROXY_FLAGS_NONE,
@@ -266,7 +279,7 @@ gcal_clock_init (GcalClock *self)
                             "org.freedesktop.login1.Manager",
                             self->cancellable,
                             login_proxy_acquired_cb,
-                            self);
+                            weak_self);
 
   schedule_update_timeout (self);
 }

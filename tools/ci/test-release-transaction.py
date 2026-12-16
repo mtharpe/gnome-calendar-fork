@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fixture tests for the strict tag and draft-release transaction.
 
-Run by the Tests workflow before any build or release work:
+Run by CircleCI ci-self-tests before any build or release work:
     python3 -I tools/ci/test-release-transaction.py
 """
 import hashlib
@@ -14,9 +14,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
-import yaml
 from datetime import datetime, timedelta, timezone
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -26,9 +25,15 @@ import owner_assertion  # noqa: E402
 from release_transaction import (  # noqa: E402
     ApiError,
     GateError,
+    GitHubApi,
+    _match_ruleset_ref_pattern,
+    created_draft_id,
     ensure_tag_ref,
     main,
     make_asset_manifest,
+    read_draft_verification,
+    releases_for_tag,
+    run_release_phase,
     run_release_transaction,
     verify_release_record,
     verify_tag_protection,
@@ -253,6 +258,28 @@ class TagCreationAndProtectionTests(unittest.TestCase):
             verify_tag_protection(protected_ruleset(), 7, "mtharpe/gnome-calendar-fork", "v0.2.0")
         with self.assertRaises(GateError):
             verify_tag_protection(protected_ruleset(), 42, "other/project", "v0.2.0")
+        with self.assertRaises(GateError):
+            verify_tag_protection(protected_ruleset(id=1), True, "mtharpe/gnome-calendar-fork", "v0.2.0")
+
+    def test_ruleset_ref_patterns_support_all_and_path_segments(self):
+        verified = verify_tag_protection(
+            protected_ruleset(conditions={"ref_name": {"include": ["~ALL"], "exclude": []}}),
+            42, "mtharpe/gnome-calendar-fork", "v0.2.0",
+        )
+        self.assertEqual(verified["id"], 42)
+        with self.assertRaises(GateError):
+            verify_tag_protection(
+                protected_ruleset(conditions={"ref_name": {"include": ["~ALL"], "exclude": ["~ALL"]}}),
+                42, "mtharpe/gnome-calendar-fork", "v0.2.0",
+            )
+        self.assertTrue(_match_ruleset_ref_pattern("refs/tags/v0.2.0", "~ALL"))
+        self.assertTrue(_match_ruleset_ref_pattern("refs/tags/v0.2.0", "refs/tags/v*"))
+        self.assertFalse(_match_ruleset_ref_pattern("refs/tags/v0/sub", "refs/tags/v*"))
+        self.assertFalse(_match_ruleset_ref_pattern("refs/tags/v0.2.0", "refs/*"))
+        self.assertTrue(_match_ruleset_ref_pattern("refs/tags/v0/sub", "refs/tags/**"))
+        self.assertTrue(_match_ruleset_ref_pattern("refs/tags/v0.2.0", "refs/tags/**/v*"))
+        self.assertTrue(_match_ruleset_ref_pattern("refs/tags/sub/v0.2.0", "refs/tags/**/v*"))
+        self.assertFalse(_match_ruleset_ref_pattern("refs/tags/v0x2x0", "refs/tags/v0.2.*"))
 
 
 class DraftReleaseTests(unittest.TestCase):
@@ -465,41 +492,21 @@ class ProtectionSummaryTests(unittest.TestCase):
             self.assertIn("PROTECTION VERIFIED", text)
             self.assertNotIn("PUBLISHED", text)
 
-
-class WorkflowPolicyTests(unittest.TestCase):
-    def test_release_is_main_dispatch_only_with_two_approval_gates(self):
-        workflow = (HERE.parents[1] / ".github/workflows/release.yml").read_text()
-        parsed = yaml.safe_load(workflow)
-        triggers = parsed.get("on", parsed.get(True))
-        self.assertIsInstance(triggers, dict)
-        self.assertIn("workflow_dispatch", triggers)
-        self.assertNotIn("push", triggers)
-        self.assertIn('"$REF" == refs/heads/main', workflow)
-        self.assertIn('"$ATTEMPT" == 1', workflow)
-        write_jobs = [name for name, job in parsed["jobs"].items()
-                      if job.get("permissions", {}).get("contents") == "write"]
-        self.assertEqual(write_jobs, ["create-tag-and-stage-draft", "publish"])
-        self.assertTrue(all("environment" not in job for job in parsed["jobs"].values()))
-
-    def test_owner_poll_jobs_are_read_only_and_writers_reject_reruns(self):
-        parsed = yaml.safe_load(
-            (HERE.parents[1] / ".github/workflows/release.yml").read_text()
-        )
-        jobs = parsed["jobs"]
-        for name in ("pre-tag-approval-wait", "final-publish-approval-wait"):
-            with self.subTest(job=name):
-                self.assertEqual(jobs[name]["permissions"]["contents"], "read")
-                self.assertEqual(jobs[name]["timeout-minutes"], 12)
-        for name in ("create-tag-and-stage-draft", "publish"):
-            with self.subTest(job=name):
-                self.assertEqual(jobs[name]["permissions"]["contents"], "write")
-                self.assertNotIn("environment", jobs[name])
-                self.assertIn("github.run_attempt == 1", jobs[name]["if"])
-        self.assertIn("pre-tag-approval-wait", jobs["create-tag-and-stage-draft"]["needs"])
-        self.assertIn("final-publish-approval-wait", jobs["publish"]["needs"])
-        self.assertIn("draft-verification", (HERE.parents[1] / ".github/workflows/release.yml").read_text())
-        self.assertIn("accepted_commit_sha", jobs["pre-tag-approval-wait"]["outputs"])
-        self.assertIn("claim_sha256", jobs["pre-tag-approval-wait"]["outputs"])
+    def test_gate_error_without_evidence_preserves_initial_summary_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "step-summary.md"
+            env = {
+                "GH_REPO": "",
+                "TAG": "v0.2.0",
+                "SHA": sha("a"),
+                "GITHUB_STEP_SUMMARY": str(summary),
+            }
+            with patch.dict(os.environ, env), redirect_stderr(io.StringIO()):
+                result = main(["--check-protection-only"])
+            self.assertEqual(result, 1)
+            text = summary.read_text()
+            self.assertIn('"tag": "v0.2.0"', text)
+            self.assertIn(f'"expected_sha": "{sha("a")}"', text)
 
 
 class OwnerAssertionTests(unittest.TestCase):
@@ -670,6 +677,66 @@ class OwnerAssertionTests(unittest.TestCase):
             with self.assertRaises(OwnerAssertionError):
                 verify_ssh_signature(signature, payload.read_bytes(), [pathlib.Path(str(unrelated) + ".pub").read_text().strip()], "mtharpe@users.noreply.github.com")
 
+    def test_ssh_signature_accepts_sk_keys_and_rejects_control_injection(self):
+        fake_sig = "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----\n"
+        for sk_prefix in ("sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"):
+            with self.subTest(sk_prefix=sk_prefix):
+                seen = []
+
+                def fake_run(cmd, **_kwargs):
+                    allowed_path = pathlib.Path(cmd[cmd.index("-f") + 1])
+                    seen.append(allowed_path.read_text(encoding="utf-8"))
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+                key = f"{sk_prefix} AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t"
+                with patch("owner_assertion.subprocess.run", side_effect=fake_run):
+                    self.assertTrue(verify_ssh_signature(fake_sig, b"payload", [key], "owner@users.noreply.github.com"))
+                self.assertEqual(seen, [f"owner@users.noreply.github.com {key}\n"])
+
+        for bad_key in (
+            "ssh-ed25519 AAAA\nevil@example.com ssh-ed25519 BBBB",
+            "ssh-ed25519 AAAA\rssh-ed25519 BBBB",
+            "ssh-ed25519 AAAA\x00BBBB",
+        ):
+            with self.subTest(bad_key=bad_key), patch("owner_assertion.subprocess.run") as run_mock:
+                with self.assertRaises(OwnerAssertionError):
+                    verify_ssh_signature(fake_sig, b"payload", [bad_key], "owner@users.noreply.github.com")
+                run_mock.assert_not_called()
+
+        for bad_principal in ("", "owner evil", "owner\nevil", "owner\x00evil"):
+            with self.subTest(bad_principal=bad_principal), patch("owner_assertion.subprocess.run") as run_mock:
+                with self.assertRaises(OwnerAssertionError):
+                    verify_ssh_signature(fake_sig, b"payload", ["ssh-ed25519 AAAA"], bad_principal)
+                run_mock.assert_not_called()
+
+    def test_bool_type_confusion_and_null_nested_commit_dicts_are_rejected(self):
+        now = datetime(2026, 12, 2, 3, 30, tzinfo=timezone.utc)
+        with self.assertRaises(OwnerAssertionError):
+            validate_owner_assertion(self.assertion(now, run_attempt=True), self.expected(), now)
+        with self.assertRaises(OwnerAssertionError):
+            owner_assertion_ref(123, True, "pre-tag", "a" * 32)
+        with self.assertRaises(GateError):
+            run_release_phase(
+                FakeGitHub({}), phase="create-tag", repo="mtharpe/gnome-calendar-fork",
+                tag="v0.2.0", sha=sha("a"), ruleset_id=42, event="workflow_dispatch",
+                assets={}, run_id=123, run_attempt=True, nonce="a" * 32,
+            )
+        for bad_commit in (
+            {"sha": sha("d"), "author": None, "parents": [{"sha": sha("a")}], "commit": {"author": {}, "committer": {}, "tree": {}}},
+            {"sha": sha("d"), "author": {"login": "mtharpe"}, "parents": [{"sha": sha("a")}], "commit": {"author": None, "committer": None, "tree": None}},
+            {"sha": sha("d"), "author": {"login": "mtharpe"}, "parents": [None], "commit": {"author": {"email": "mtharpe@users.noreply.github.com"}, "committer": {"email": "mtharpe@users.noreply.github.com"}, "tree": None}},
+        ):
+            with self.subTest(bad_commit=bad_commit), self.assertRaises(OwnerAssertionError):
+                verify_owner_commit(
+                    bad_commit, ["ssh-ed25519 AAAA"],
+                    {**self.expected(), "owner_email": "mtharpe@users.noreply.github.com", "build_tree_sha": sha("c")},
+                    now,
+                )
+        summary = owner_assertion._challenge_summary(
+            {"stage": "pre-tag", "owner": "alice"}, "release-approvals/1-1-pre-tag-" + "a" * 32, sha("a")
+        )
+        self.assertIn("alice@users.noreply.github.com", summary)
+
     def test_owner_commit_authenticates_claim_and_exact_build_parent_and_tree(self):
         now = datetime(2026, 12, 2, 3, 30, tzinfo=timezone.utc)
         claim = self.assertion(now)
@@ -738,6 +805,13 @@ class FakeGitHub:
         self.tag_ref = None
         self.release = None
         self.release_exists = False
+        # Other releases in the list: earlier drafts, other tags (#85).
+        self.extra_releases = []
+        # A second draft for the tag appears while ours is created (#85).
+        self.duplicate_on_create = False
+        # Like `gh release create`, the create call returns no record by default.
+        self.create_returns_record = False
+        self.release_list_error = False
         self.bad_draft_digest = False
         self.tag_create_uncertain = False
         self.draft_create_uncertain = False
@@ -785,11 +859,18 @@ class FakeGitHub:
             raise ApiError("uncertain create-ref response")
         return self.tag_ref
 
-    def get_release_by_tag(self, tag):
-        self.calls.append("get-release-by-tag")
+    # No get_release_by_tag: GET releases/tags/{tag} never returns drafts (#85), so the
+    # code must not ask for it; calling it would raise AttributeError here.
+    def list_releases(self):
+        self.calls.append("list-releases")
+        if self.release_list_error:
+            raise ApiError("HTTP 502 listing releases")
+        releases = list(self.extra_releases)
         if self.release_exists:
-            return {"id": 99, "tag_name": tag, "draft": False}
-        return self.release
+            releases.append({"id": 99, "tag_name": "v0.2.0", "draft": False})
+        if self.release is not None:
+            releases.append(self.release)
+        return releases
 
     def create_draft_release(self, tag, expected_sha, manifest, **_kwargs):
         self.calls.append("create-draft")
@@ -800,9 +881,11 @@ class FakeGitHub:
         if self.bad_draft_digest and assets:
             assets[0]["digest"] = "sha256:" + sha("f")
         self.release = {"id": 77, "tag_name": tag, "target_commitish": expected_sha, "draft": True, "assets": assets}
+        if self.duplicate_on_create:
+            self.extra_releases.append({"id": 78, "tag_name": tag, "draft": True, "assets": []})
         if self.draft_create_uncertain:
             raise ApiError("uncertain create response")
-        return self.release
+        return dict(self.release) if self.create_returns_record else None
 
     def get_release(self, release_id):
         self.calls.append(f"get-release:{release_id}")
@@ -1143,6 +1226,285 @@ class ProductionPhasedEntrypointTests(unittest.TestCase):
             self.assertEqual(result, 1)
             self.assertEqual(api.publish_ids, [77])
             self.assertTrue(api.release["draft"])
+            summary = (root / "step-summary.md").read_text()
+            self.assertIn('"write": "publish"', summary)
+            self.assertIn('"observed_draft": true', summary)
+
+    def test_uncertain_publish_reconcile_read_failure_attaches_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = self.make_phase_assets(root)
+            api = FakeGitHub(make_asset_manifest(assets))
+            self.prepare_tag_and_draft(api, root, assets)
+            api.publish_uncertain_before_success = True
+            orig_get_release = api.get_release
+            reads = [0]
+
+            def fail_after_precheck(release_id):
+                reads[0] += 1
+                if reads[0] == 1:
+                    return orig_get_release(release_id)
+                raise ApiError("HTTP 503 during reconciliation")
+
+            api.get_release = fail_after_precheck
+            result, _, _, _ = self.call_phase(api, root, "publish", assets=assets, draft_id=77)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.publish_ids, [77])
+            summary = (root / "step-summary.md").read_text()
+            self.assertIn('"write": "publish"', summary)
+            self.assertIn('"reconciliation_error": "HTTP 503 during reconciliation"', summary)
+
+    def test_publish_refetches_ruleset_immediately_before_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = self.make_phase_assets(root)
+            api = FakeGitHub(make_asset_manifest(assets))
+            self.prepare_tag_and_draft(api, root, assets)
+            orig_get_release = api.get_release
+
+            def mutate_ruleset_on_draft_read(release_id):
+                record = orig_get_release(release_id)
+                api.ruleset = protected_ruleset(updated_at="2026-12-02T03:05:00Z")
+                return record
+
+            api.get_release = mutate_ruleset_on_draft_read
+            result, _, _, _ = self.call_phase(api, root, "publish", assets=assets, draft_id=77)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.publish_ids, [])
+
+    def test_ssh_signing_keys_are_paginated(self):
+        commands = []
+
+        def fake_run(command, **_kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(
+                command, 0,
+                json.dumps([[{"key": "ssh-ed25519 AAAA"}], [{"key": "sk-ssh-ed25519@openssh.com BBBB"}]]),
+                "",
+            )
+
+        api = GitHubApi("o/r")
+        with patch("release_transaction.subprocess.run", side_effect=fake_run):
+            keys = api.get_owner_ssh_signing_keys("alice")
+        self.assertEqual(keys, ["ssh-ed25519 AAAA", "sk-ssh-ed25519@openssh.com BBBB"])
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--paginate", commands[0])
+        self.assertIn("--slurp", commands[0])
+        self.assertEqual(commands[0][-1], "users/alice/ssh_signing_keys?per_page=100")
+
+    def test_read_draft_verification_rejects_bool_ruleset_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = self.make_phase_assets(root)
+            manifest = make_asset_manifest(assets)
+            manifest_hash = hashlib.sha256(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            record = {
+                "schema": "gnome-calendar-release-draft/v1",
+                "repository": "mtharpe/gnome-calendar-fork",
+                "tag": "v0.2.0",
+                "build_sha": sha("a"),
+                "tag_sha": sha("a"),
+                "draft": True,
+                "release_id": 77,
+                "asset_manifest": manifest,
+                "asset_manifest_sha256": manifest_hash,
+                "ruleset_id": True,
+                "ruleset_updated_at": "2026-12-02T03:00:00Z",
+            }
+            path = root / "draft-verification.json"
+            raw = json.dumps(record, sort_keys=True).encode()
+            path.write_bytes(raw)
+            with self.assertRaises(GateError):
+                read_draft_verification(
+                    path, hashlib.sha256(raw).hexdigest(),
+                    repository="mtharpe/gnome-calendar-fork", tag="v0.2.0",
+                    expected_sha=sha("a"), release_id=77, asset_manifest=manifest,
+                    ruleset_id=1, ruleset_updated_at="2026-12-02T03:00:00Z",
+                )
+
+    # #85: drafts are found in the release list; GET releases/tags/{tag} never shows them.
+    def test_stage_draft_finds_its_draft_in_the_list_among_other_releases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = self.make_phase_assets(root)
+            api = FakeGitHub(make_asset_manifest(assets))
+            api.extra_releases = [
+                {"id": 11, "tag_name": "v0.1.0", "draft": False},
+                {"id": 12, "tag_name": "v0.3.0-rc1", "draft": True},
+            ]
+            self.prepare_tag_and_draft(api, root, assets)
+            self.assertIn("list-releases", api.calls)
+            result, _, _, _ = self.call_phase(api, root, "publish", assets=assets, draft_id=77)
+            self.assertEqual(result, 0)
+            self.assertEqual(api.publish_ids, [77])
+
+    def test_two_drafts_for_the_tag_after_create_fail_closed_without_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = self.make_phase_assets(root)
+            api = FakeGitHub(make_asset_manifest(assets))
+            result, _, _, handoff = self.call_phase(api, root, "create-tag")
+            self.assertEqual(result, 0)
+            api.duplicate_on_create = True
+            result, _, output, _ = self.call_phase(api, root, "stage-draft", assets=assets, handoff=handoff)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.calls.count("create-draft"), 1)
+            self.assertNotIn("release_id=", output.read_text() if output.exists() else "")
+            self.assertFalse((root / "draft-verification.json").exists())
+            self.assertEqual(api.deleted_releases, [])
+            self.assertEqual(api.publish_ids, [])
+
+    def test_publish_refuses_when_a_second_draft_names_the_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = self.make_phase_assets(root)
+            api = FakeGitHub(make_asset_manifest(assets))
+            self.prepare_tag_and_draft(api, root, assets)
+            api.extra_releases.append({"id": 78, "tag_name": "v0.2.0", "draft": True})
+            result, _, _, _ = self.call_phase(api, root, "publish", assets=assets, draft_id=77)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.publish_ids, [])
+            self.assertTrue(api.release["draft"])
+
+    def test_existing_draft_stops_create_tag_and_stage_draft_before_writes(self):
+        for phase in ("create-tag", "stage-draft"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                assets = self.make_phase_assets(root)
+                api = FakeGitHub(make_asset_manifest(assets))
+                if phase == "stage-draft":
+                    api.tag_ref = ref("commit", sha("a"))
+                api.extra_releases = [{"id": 66, "tag_name": "v0.2.0", "draft": True}]
+                # The pre-tag claim (tag absent at challenge time) covers both phases.
+                result, _, _, _ = self.call_phase(api, root, phase, assets=assets)
+                self.assertEqual(result, 1)
+                self.assertEqual(api.create_refs, [])
+                self.assertNotIn("create-draft", api.calls)
+                self.assertIn("list-releases", api.calls)
+
+    def test_release_list_error_stops_stage_draft_before_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = self.make_phase_assets(root)
+            api = FakeGitHub(make_asset_manifest(assets))
+            result, _, _, handoff = self.call_phase(api, root, "create-tag")
+            self.assertEqual(result, 0)
+            api.release_list_error = True
+            result, _, _, _ = self.call_phase(api, root, "stage-draft", assets=assets, handoff=handoff)
+            self.assertEqual(result, 1)
+            self.assertNotIn("create-draft", api.calls)
+
+
+class DraftLookupTests(unittest.TestCase):
+    """#85: a draft is found by listing releases, never by GET releases/tags/{tag}."""
+
+    def test_adapter_finds_the_new_draft_in_the_list_while_by_tag_404s(self):
+        draft = {"id": 77, "tag_name": "v0.2.0", "draft": True, "assets": []}
+        other = {"id": 12, "tag_name": "v0.1.0", "draft": False, "assets": []}
+        commands = []
+
+        def fake_run(command, **_kwargs):
+            commands.append(command)
+            endpoint = command[-1]
+            if command[:3] == ["gh", "release", "create"]:
+                # gh prints the URL only; a draft's URL names an untagged-* placeholder.
+                return subprocess.CompletedProcess(
+                    command, 0, "https://github.com/o/r/releases/tag/untagged-1a2b3c\n", "")
+            if endpoint == "repos/o/r/releases/tags/v0.2.0":
+                # What GitHub does for a draft (run 47613049985).
+                return subprocess.CompletedProcess(command, 1, "", "gh: Not Found (HTTP 404)")
+            if endpoint == "repos/o/r/releases?per_page=100" and "--paginate" in command:
+                return subprocess.CompletedProcess(command, 0, json.dumps([[other], [draft]]), "")
+            raise AssertionError(f"unexpected command: {command}")
+
+        api = GitHubApi("o/r")
+        with patch("release_transaction.subprocess.run", side_effect=fake_run):
+            created = api.create_draft_release("v0.2.0", sha("a"), {}, title="t", notes="", prerelease=True)
+            self.assertIsNone(created)
+            self.assertEqual(created_draft_id(api, "v0.2.0", created), 77)
+            self.assertFalse(any("releases/tags/" in part for command in commands for part in command))
+            # The lookup the old code used cannot see the draft at all.
+            self.assertIsNone(api._api("repos/o/r/releases/tags/v0.2.0", allow_404=True))
+
+    def test_two_drafts_for_one_tag_fail_closed(self):
+        api = FakeGitHub({})
+        api.extra_releases = [
+            {"id": 77, "tag_name": "v0.2.0", "draft": True},
+            {"id": 78, "tag_name": "v0.2.0", "draft": True},
+        ]
+        with self.assertRaisesRegex(GateError, r"found 2 \(77 \(draft\), 78 \(draft\)\)"):
+            created_draft_id(api, "v0.2.0", None)
+        with self.assertRaisesRegex(GateError, "found 2"):
+            created_draft_id(api, "v0.2.0", {"id": 77})
+
+    def test_created_draft_must_be_the_only_release_the_create_id_and_a_draft(self):
+        api = FakeGitHub({})
+        with self.assertRaisesRegex(GateError, "found 0"):
+            created_draft_id(api, "v0.2.0", None)
+        api.extra_releases = [{"id": 77, "tag_name": "v0.2.0", "draft": True}]
+        self.assertEqual(created_draft_id(api, "v0.2.0", {"id": 77}), 77)
+        with self.assertRaisesRegex(GateError, "is 77, not 76"):
+            created_draft_id(api, "v0.2.0", {"id": 76})
+        api.extra_releases = [{"id": 77, "tag_name": "v0.2.0", "draft": False}]
+        with self.assertRaisesRegex(GateError, "not a draft"):
+            created_draft_id(api, "v0.2.0", None)
+        api.extra_releases = [{"id": True, "tag_name": "v0.2.0", "draft": True}]
+        with self.assertRaisesRegex(GateError, "no valid ID"):
+            created_draft_id(api, "v0.2.0", None)
+
+    def test_malformed_release_list_fails_closed(self):
+        api = FakeGitHub({})
+        for listing in ({"message": "x"}, [{"id": 1}], ["v0.2.0"]):
+            with self.subTest(listing=listing):
+                api.list_releases = lambda listing=listing: listing
+                with self.assertRaises(ApiError):
+                    releases_for_tag(api, "v0.2.0")
+
+    def test_preflight_sees_an_existing_draft(self):
+        api = FakeGitHub({})
+        api.extra_releases = [{"id": 66, "tag_name": "v0.2.0", "draft": True}]
+        with self.assertRaisesRegex(OwnerAssertionError, "already exists"):
+            owner_assertion._preflight_tag(api, "v0.2.0", sha("a"))
+        with self.assertRaisesRegex(GateError, r"66 \(draft\)"):
+            run_release_transaction(
+                api, repo="mtharpe/gnome-calendar-fork", tag="v0.2.0", sha=sha("a"),
+                event="workflow_dispatch", ruleset_id=42, assets=make_dummy_manifest(),
+            )
+        self.assertEqual(api.create_refs, [])
+        self.assertNotIn("create-draft", api.calls)
+        api.extra_releases = [{"id": 11, "tag_name": "v0.2.0-rc1", "draft": True}]
+        self.assertEqual(owner_assertion._preflight_tag(api, "v0.2.0", sha("a")), "absent")
+
+    def test_check_release_absent_mode_counts_drafts(self):
+        for releases, expected in (
+            ([], 0),
+            ([{"id": 11, "tag_name": "v0.1.0", "draft": False}], 0),
+            ([{"id": 66, "tag_name": "v0.2.0", "draft": True}], 1),
+            ([{"id": 67, "tag_name": "v0.2.0", "draft": False}], 1),
+        ):
+            with self.subTest(releases=releases), tempfile.TemporaryDirectory() as tmp:
+                api = FakeGitHub({})
+                api.extra_releases = releases
+                env = {"GH_REPO": "mtharpe/gnome-calendar-fork", "TAG": "v0.2.0",
+                       "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "summary.md")}
+                with patch.dict(os.environ, env), \
+                     patch("release_transaction.GitHubApi", return_value=api), \
+                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(["--check-release-absent"]), expected)
+                self.assertEqual(api.calls, ["list-releases"])
+
+    def test_no_code_path_asks_for_a_release_by_tag(self):
+        for name in ("release_transaction.py", "owner_assertion.py", "check-release-tag.sh"):
+            with self.subTest(file=name):
+                text = (HERE / name).read_text()
+                self.assertNotIn("get_release_by_tag", text)
+                self.assertNotIn("gh release view", text)
+                # Only comments and docstrings may name the endpoint, never a request.
+                self.assertNotRegex(text, r"_api\(\s*f?[\"'][^\"']*releases/tags/")
+                self.assertNotRegex(text, r"gh api [^\n]*releases/tags/")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

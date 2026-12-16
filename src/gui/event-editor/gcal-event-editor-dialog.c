@@ -70,6 +70,7 @@ struct _GcalEventEditorDialog
   GcalConferenceSection *conference_section;
   GtkWidget *editor_page;
   AdwBanner *save_banner;
+  char *save_banner_detail; /* shown by the banner's Details button, or NULL */
   GcalManager *calendar_manager;
   GcalConferenceManager *conference_manager;
   GCancellable *save_cancellable;
@@ -92,8 +93,8 @@ struct _GcalEventEditorDialog
   gboolean          event_is_new;
   gboolean          writable;
   gboolean          saving;
-  /* A confirmed plain split is still shown only to display its warning. */
-  gboolean          saved_split_without_window;
+  /* A confirmed save that cannot be retried from the current editor state. */
+  gboolean          save_locked;
 };
 
 G_DEFINE_TYPE (GcalEventEditorDialog, gcal_event_editor_dialog, ADW_TYPE_DIALOG)
@@ -143,7 +144,7 @@ validate (GcalEventEditorDialog *self)
   event_name = self->edited_event ? gcal_event_get_summary (self->edited_event) : NULL;
 
   gtk_widget_action_set_enabled (GTK_WIDGET (self), "event-editor.save", self->edited_event && !self->saving &&
-    !self->saved_split_without_window &&
+    !self->save_locked &&
     (!self->writable || gcal_util_is_valid_event_name (event_name)));
 }
 
@@ -179,7 +180,7 @@ set_saving (GcalEventEditorDialog *self, gboolean saving)
  * @message says so itself (#66). A revealed banner is also announced (#66),
  * so a screen reader hears the refusal it would otherwise never reach. */
 static void
-show_save_banner (GcalEventEditorDialog *self, const char *message, gboolean not_saved)
+show_save_banner (GcalEventEditorDialog *self, const char *message, const char *detail, gboolean not_saved)
 {
   g_autofree char *title = NULL;
   if (message && not_saved)
@@ -193,6 +194,10 @@ show_save_banner (GcalEventEditorDialog *self, const char *message, gboolean not
     }
   if (title)
     adw_banner_set_title (self->save_banner, title);
+  /* Only a message with a detail gets the Details button. */
+  g_free (self->save_banner_detail);
+  self->save_banner_detail = g_strdup (detail);
+  adw_banner_set_button_label (self->save_banner, detail ? _("Details") : NULL);
   adw_banner_set_revealed (self->save_banner, message != NULL);
   if (title)
     gtk_accessible_announce (GTK_ACCESSIBLE (self->save_banner), title, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
@@ -203,7 +208,33 @@ static void
 show_save_message (GcalEventEditorDialog *self, const char *message, gboolean not_saved)
 {
   gcal_conference_section_show_message (self->conference_section, message);
-  show_save_banner (self, message, not_saved);
+  show_save_banner (self, message, NULL, not_saved);
+}
+
+/* A long explanation: the banner carries the one-line @summary and a Details
+ * button for @detail; the conference group keeps both sentences together. */
+static void
+show_save_message_detailed (GcalEventEditorDialog *self, const char *summary, const char *detail, gboolean not_saved)
+{
+  g_autofree char *full = g_strdup_printf ("%s %s", summary, detail);
+
+  gcal_conference_section_show_message (self->conference_section, full);
+  show_save_banner (self, summary, detail, not_saved);
+}
+
+static void
+on_save_banner_details_clicked_cb (GcalEventEditorDialog *self)
+{
+  AdwDialog *dialog;
+
+  if (!self->save_banner_detail)
+    return;
+
+  dialog = adw_alert_dialog_new (_("Save Details"), self->save_banner_detail);
+  adw_alert_dialog_add_response (ADW_ALERT_DIALOG (dialog), "close", _("_Close"));
+  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "close");
+  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "close");
+  adw_dialog_present (dialog, GTK_WIDGET (self));
 }
 
 static void
@@ -217,7 +248,7 @@ set_event (GcalEventEditorDialog *self,
 
   GCAL_ENTRY;
   self->generation++;
-  self->saved_split_without_window = FALSE;
+  self->save_locked = FALSE;
   self->loading = TRUE;
   self->invitation_modified = FALSE;
   self->invitation_target_generation++;
@@ -226,6 +257,14 @@ set_event (GcalEventEditorDialog *self,
   g_clear_object (&self->save_cancellable);
   set_saving (self, FALSE);
   adw_banner_set_revealed (self->save_banner, FALSE);
+
+  if (self->nav_view && self->main_page)
+    adw_navigation_view_pop_to_page (ADW_NAVIGATION_VIEW (self->nav_view),
+                                     ADW_NAVIGATION_PAGE (self->main_page));
+
+  self->attendees_model = NULL;
+  if (self->attendee_details_page)
+    gcal_attendee_details_page_set_attendees (GCAL_ATTENDEE_DETAILS_PAGE (self->attendee_details_page), NULL);
 
   g_clear_pointer (&self->edited_event, g_object_unref);
 
@@ -374,6 +413,19 @@ editor_save_failed (EditorSave *save, const char *message, gboolean stated)
     }
   editor_save_free (save);
 }
+/* As editor_save_failed(), with a one-line @summary in the banner and the rest
+ * of the explanation, @detail, behind its Details button. */
+static void
+editor_save_failed_detailed (EditorSave *save, const char *summary, const char *detail)
+{
+  g_autoptr (GcalEventEditorDialog) self = editor_save_get_current (save);
+  if (self)
+    {
+      set_saving (self, FALSE);
+      show_save_message_detailed (self, summary, detail, TRUE);
+    }
+  editor_save_free (save);
+}
 /* Keep the Calendar window alive across the dialog's close. A floating
  * editor can have its own root, so follow its transient parent first. */
 static GtkWindow *
@@ -404,17 +456,19 @@ editor_save_completed (EditorSave *save, GcalConferenceOperation *operation, gbo
       if (!operation || operation->state == GCAL_CONFERENCE_OPERATION_DONE || operation->state == GCAL_CONFERENCE_OPERATION_COMMITTED)
         {
           gboolean warn_utc = !operation && save->future_left_in_utc;
-          const char *warning = _("The series was split, but its future meetings are in UTC and will move by an hour at the next clock change. Open the first of them and set its time zone.");
+          const char *warning_summary = _("The series was split, but its future meetings are in UTC.");
+          const char *warning_detail = _("They will move by an hour at the next clock change. Open the first of them and set its time zone.");
+          g_autofree char *warning = g_strdup_printf ("%s %s", warning_summary, warning_detail);
           g_autoptr (GtkWindow) window = warn_utc ? editor_calendar_window (self, save->application) : NULL;
           if (warn_utc && !window)
-            self->saved_split_without_window = TRUE;
+            self->save_locked = TRUE;
           set_saving (self, FALSE);
           if (warn_utc && !window)
             {
               /* A confirmed split cannot be saved again from the old event. */
               gtk_widget_set_sensitive (self->editor_page, FALSE);
               gtk_widget_action_set_enabled (GTK_WIDGET (self), "event-editor.save", FALSE);
-              show_save_message (self, warning, FALSE);
+              show_save_message_detailed (self, warning_summary, warning_detail, FALSE);
             }
           else
             {
@@ -432,13 +486,16 @@ editor_save_completed (EditorSave *save, GcalConferenceOperation *operation, gbo
           if (saved) set_event (self, saved, FALSE);
           else
             {
+              self->save_locked = TRUE;
               set_saving (self, FALSE);
               gtk_widget_set_sensitive (self->editor_page, FALSE);
               gtk_widget_action_set_enabled (GTK_WIDGET (self), "event-editor.save", FALSE);
             }
-          show_save_message (self, operation->rezone_pending
-            ? _("The series was split, but its future meetings may show at the wrong time until their time zone is restored in Settings.")
-            : _("The event was saved. Conference cleanup needs attention in Settings."), FALSE);
+          if (operation->rezone_pending)
+            show_save_message_detailed (self, _("The series was split, but its future meetings may show at the wrong time."),
+                                        _("Restore their time zone in Settings."), FALSE);
+          else
+            show_save_message (self, _("The event was saved. Conference cleanup needs attention in Settings."), FALSE);
         }
     }
   else
@@ -520,9 +577,12 @@ editor_save_dispatch (EditorSave *save)
    * first meeting does it cover the whole series. */
   if (save->series_delivery && save->mod != GCAL_RECURRENCE_MOD_THIS_AND_FUTURE)
     {
-      editor_save_failed (save, save->mod == GCAL_RECURRENCE_MOD_THIS_ONLY
-        ? _("Guests can’t be sent a change to this meeting alone. To change this meeting and the ones after it, save again and choose All Future Events. Your changes are still here.")
-        : _("Guests can be sent a change to the whole series only from its first meeting. Open the first meeting and save with All Future Events. Your changes are still here."), FALSE);
+      editor_save_failed_detailed (save, save->mod == GCAL_RECURRENCE_MOD_THIS_ONLY
+        ? _("Guests can’t be sent a change to this meeting alone.")
+        : _("Guests can be sent a change to the whole series only from its first meeting."),
+        save->mod == GCAL_RECURRENCE_MOD_THIS_ONLY
+        ? _("To change this meeting and the ones after it, save again and choose All Future Events. Your changes are still here.")
+        : _("Open the first meeting and save with All Future Events. Your changes are still here."));
       return;
     }
   gcal_event_save_async (save->calendar_manager, save->conference_manager, save->original, save->edited,
@@ -618,20 +678,29 @@ on_invitation_identity (GObject *source, GAsyncResult *result, gpointer data)
           GcalEventOrganizer *organizer = self->event ? gcal_event_get_organizer (self->event) : NULL;
           gboolean existing_invitation = !self->event_is_new && self->event &&
             e_cal_component_has_attendees (gcal_event_get_component (self->event));
+          gboolean apply_participants = request->participants_changed ||
+            (!existing_invitation && self->invitation_modified);
           if (existing_invitation && (!organizer ||
               !e_cal_util_email_addresses_equal (email, gcal_event_organizer_get_uri (organizer)) ||
               (gcal_event_organizer_get_sent_by (organizer) && *gcal_event_organizer_get_sent_by (organizer))))
             show_save_message (self, _("Only the original organizer can update meeting invitations. Your changes are still here."), TRUE);
-          else if (request->participants_changed &&
-                   !gcal_attendees_section_apply (GCAL_ATTENDEES_SECTION (self->attendees_section), email, &error))
-            show_save_message (self, error->message, TRUE);
           else
             {
-              if (request->participants_changed) self->invitation_modified = TRUE;
-              g_set_object (&self->invitation_verified_calendar, request->calendar);
-              self->invitation_verified_generation = request->target_generation;
-              if (save_event (self, gcal_event_get_calendar (self->edited_event)))
-                clear_and_hide_dialog (self);
+              /* Clear any draft ORGANIZER stamped by an earlier failed save on a
+               * different calendar when the original event had no organizer. */
+              if (apply_participants && !existing_invitation && self->invitation_modified && !organizer)
+                gcal_event_clear_organizer (self->edited_event);
+              if (apply_participants &&
+                  !gcal_attendees_section_apply (GCAL_ATTENDEES_SECTION (self->attendees_section), email, &error))
+                show_save_message (self, error->message, TRUE);
+              else
+                {
+                  if (apply_participants) self->invitation_modified = TRUE;
+                  g_set_object (&self->invitation_verified_calendar, request->calendar);
+                  self->invitation_verified_generation = request->target_generation;
+                  if (save_event (self, gcal_event_get_calendar (self->edited_event)))
+                    clear_and_hide_dialog (self);
+                }
             }
         }
     }
@@ -691,7 +760,7 @@ save_event (GcalEventEditorDialog *self, GcalCalendar *calendar)
 {
   GcalCalendar *selected = gcal_calendar_combo_row_get_calendar (self->calendar_combo_row);
   g_autoptr (GError) error = NULL;
-  if (self->saving || self->saved_split_without_window) return FALSE;
+  if (self->saving || self->save_locked) return FALSE;
   if (!valid_event_interval (self->edited_event))
     {
       show_save_message (self, _("The event end must be after its start. Review the start and end times before saving."), TRUE);
@@ -791,7 +860,7 @@ on_event_editor_save_action_activated_cb (GtkWidget  *widget,
                                           GVariant   *param)
 {
   GcalEventEditorDialog *self = GCAL_EVENT_EDITOR_DIALOG (widget);
-  if (self->saving || !self->edited_event) return;
+  if (self->saving || self->save_locked || !self->edited_event) return;
   if (self->writable)
     {
       /* Keyboard Save can run while a typed date/time still has focus. Commit
@@ -799,7 +868,7 @@ on_event_editor_save_action_activated_cb (GtkWidget  *widget,
       adw_dialog_set_focus (ADW_DIALOG (self), self->done_button);
       if (!gcal_schedule_section_commit (self->schedule_section))
         {
-          show_save_banner (self, _("Enter a valid start and end, with the end after the start."), TRUE);
+          show_save_banner (self, _("Enter a valid start and end, with the end after the start."), NULL, TRUE);
           validate (self);
           return;
         }
@@ -817,14 +886,18 @@ on_show_attendees_detail_page_action_activated_cb (GtkWidget  *widget,
 {
   GcalEventEditorDialog *self = GCAL_EVENT_EDITOR_DIALOG (widget);
 
+  if (!self->attendees_model)
+    return;
+
   gcal_attendee_details_page_set_attendees (GCAL_ATTENDEE_DETAILS_PAGE (self->attendee_details_page),
                                             self->attendees_model);
 
   gcal_attendee_details_page_set_type_filter (GCAL_ATTENDEE_DETAILS_PAGE (self->attendee_details_page),
                                               g_variant_get_uint32 (param));
 
-  adw_navigation_view_push (ADW_NAVIGATION_VIEW (self->nav_view),
-                            ADW_NAVIGATION_PAGE (self->attendee_details_page));
+  if (adw_navigation_view_get_visible_page (ADW_NAVIGATION_VIEW (self->nav_view)) != ADW_NAVIGATION_PAGE (self->attendee_details_page))
+    adw_navigation_view_push (ADW_NAVIGATION_VIEW (self->nav_view),
+                              ADW_NAVIGATION_PAGE (self->attendee_details_page));
 }
 
 static void
@@ -901,6 +974,7 @@ gcal_event_editor_dialog_finalize (GObject *object)
   if (self->save_cancellable) g_cancellable_cancel (self->save_cancellable);
   g_clear_object (&self->save_cancellable);
   g_clear_object (&self->invitation_verified_calendar);
+  g_clear_pointer (&self->save_banner_detail, g_free);
   g_clear_object (&self->calendar_manager);
   g_clear_object (&self->conference_manager);
   g_clear_object (&self->read_only_calendar_model);
@@ -1040,6 +1114,7 @@ gcal_event_editor_dialog_class_init (GcalEventEditorDialogClass *klass)
 
   /* callbacks */
   gtk_widget_class_bind_template_callback (widget_class, on_cancel_button_clicked_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_save_banner_details_clicked_cb);
   gtk_widget_class_bind_template_callback (widget_class, on_delete_row_activated_cb);
 
   gtk_widget_class_install_action (widget_class, "event-editor.save", NULL, on_event_editor_save_action_activated_cb);
@@ -1068,7 +1143,19 @@ static void
 on_editor_closed (AdwDialog *dialog, gpointer data)
 {
   GcalEventEditorDialog *self = GCAL_EVENT_EDITOR_DIALOG (dialog);
-  if (self->edited_event) set_event (self, NULL, FALSE);
+  if (self->edited_event)
+    {
+      set_event (self, NULL, FALSE);
+    }
+  else
+    {
+      if (self->nav_view && self->main_page)
+        adw_navigation_view_pop_to_page (ADW_NAVIGATION_VIEW (self->nav_view),
+                                         ADW_NAVIGATION_PAGE (self->main_page));
+      self->attendees_model = NULL;
+      if (self->attendee_details_page)
+        gcal_attendee_details_page_set_attendees (GCAL_ATTENDEE_DETAILS_PAGE (self->attendee_details_page), NULL);
+    }
 }
 
 static void

@@ -12,6 +12,7 @@ sources += files(
   'gcal-event-save.c',
   'gcal-event-reply.c',
   'gcal-event-list.c',
+  'gcal-invitation-inbox.c',
   'gcal-global.c',
   'gcal-log.c',
   'gcal-manager.c',

@@ -136,9 +136,15 @@ static JsonNode *load (const char *filename)
   gboolean valid = fstat (fd, &st) == 0 && S_ISREG (st.st_mode) && st.st_uid == getuid () && !(st.st_mode & 077) && st.st_size < 1024 * 1024;
   GString *data = g_string_new (NULL);
   char buffer[4096];
-  ssize_t n;
-  while (valid && (n = read (fd, buffer, sizeof buffer)) > 0)
+  ssize_t n = 0;
+  while (valid && (n = read (fd, buffer, sizeof buffer)) != 0)
     {
+      if (n < 0)
+        {
+          if (errno == EINTR) continue;
+          valid = FALSE;
+          break;
+        }
       g_string_append_len (data, buffer, n);
       if (data->len > 1024 * 1024) valid = FALSE;
     }
@@ -169,6 +175,7 @@ static gboolean identify (void)
 }
 static JsonObject *get (const char *uri)
 {
+  last_status = 0;
   g_autoptr (GcalConferenceHttpRequest) request = gcal_conference_http_request_new ("GET", uri, NULL, NULL, NULL, &failure);
   if (!request) return NULL;
   GAsyncResult *pending = NULL;
@@ -798,8 +805,9 @@ int main (int argc, char **argv)
       gint selection = -1;
       if (argc == 6)
         {
+          errno = 0;
           char *end; gint64 v = g_ascii_strtoll (argv[5], &end, 10);
-          if (*end || v < 0 || v > G_MAXINT) return 2;
+          if (end == argv[5] || *end || errno == ERANGE || v < 0 || v > G_MAXINT) { close (lock); return 2; }
           selection = v;
         }
       success = prepare (argv[2], argv[4], selection);

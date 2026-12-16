@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Judge the GLib TAP cases inside one meson test of a testlog.json.
 
-Usage: check-tap-cases.py --test NAME [--min-cases N] <testlog.json>
+Usage: check-tap-cases.py --test NAME [--min-cases N] [--cases-from-source FILE.c] <testlog.json>
 
 meson runs a GLib test binary as one test and records only its exit code, so a
 case that calls g_test_skip() (or is marked TODO/incomplete) passes unseen. This
@@ -15,8 +15,11 @@ reads the binary's TAP output from the log's "stdout" and fails when:
   start of a line count toward the plan; a subtest's parent reports its own line;
 - the number of "ok"/"not ok" lines differs from the plan (a crash mid-run);
 - fewer than N cases ran (--min-cases), so a case dropped from the binary fails.
+  --cases-from-source derives a floor from the test's C source instead of a number
+  kept by hand: the count of g_test_add*() calls outside comments (a case
+  registered in a loop only raises the real count, so the floor stays valid).
 
-Used by the wayland-popover job (.github/workflows/tests.yml) for event-popover;
+Used by the wayland-tests job (.circleci/config.yml) for event-popover;
 tools/ci/test-check-tap-cases.py self-tests it.
 """
 import argparse
@@ -25,10 +28,23 @@ import pathlib
 import re
 import sys
 
-PLAN = re.compile(r"^1\.\.(\d+)\s*(?:#\s*(.*))?$")
+PLAN = re.compile(r"^(\s*)1\.\.(\d+)\s*(?:#\s*(.*))?$")
 RESULT = re.compile(r"^(\s*)(not ok|ok)\b\s*(\d+)?\s*([^#]*?)\s*(?:#\s*(.*))?$")
 BAIL = re.compile(r"^\s*Bail out!", re.IGNORECASE)
 DIRECTIVE = re.compile(r"^(SKIP|TODO)", re.IGNORECASE)
+
+
+ADD_CALL = re.compile(r"\bg_test_add(?:_func|_data_func|_data_func_full)?\s*\(")
+COMMENT = re.compile(
+    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|/\*.*?\*/|//[^\n]*""",
+    re.DOTALL,
+)
+
+
+def cases_in_source(path):
+    """Count g_test_add*() calls in a C file, ignoring comments."""
+    stripped = COMMENT.sub(lambda m: m.group(1) if m.group(1) is not None else " ", path.read_text())
+    return len(ADD_CALL.findall(stripped))
 
 
 def find_test(path, name):
@@ -45,8 +61,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", required=True, help="meson test name, e.g. event-popover")
     parser.add_argument("--min-cases", type=int, default=1)
+    parser.add_argument("--cases-from-source", type=pathlib.Path, default=None,
+                        help="C source of the test: its g_test_add*() count is the minimum number of cases")
     parser.add_argument("testlog", type=pathlib.Path)
     args = parser.parse_args()
+
+    if args.cases_from_source is not None:
+        if not args.cases_from_source.is_file():
+            raise SystemExit(f"Test source not found: {args.cases_from_source}")
+        derived = cases_in_source(args.cases_from_source)
+        if derived < 1:
+            raise SystemExit(f"No g_test_add calls found in {args.cases_from_source}")
+        args.min_cases = max(args.min_cases, derived)
 
     if not args.testlog.is_file():
         raise SystemExit(f"Test log not found: {args.testlog}")
@@ -67,10 +93,16 @@ def main():
             bailed = bailed or line.strip()
             continue
         m = PLAN.match(line)
-        if m and plan is None:
-            plan = int(m.group(1))
-            if m.group(2) and DIRECTIVE.match(m.group(2).strip()):
-                sub_problems.append(f"PLAN SKIP: whole binary skipped # {m.group(2).strip()}")
+        if m:
+            indent, count, comment = m.groups()
+            comment = (comment or "").strip()
+            if indent:
+                if comment and DIRECTIVE.match(comment):
+                    sub_problems.append(f"subtest PLAN SKIP: 1..{count} # {comment}")
+            elif plan is None:
+                plan = int(count)
+                if comment and DIRECTIVE.match(comment):
+                    sub_problems.append(f"PLAN SKIP: whole binary skipped # {comment}")
             continue
         m = RESULT.match(line)
         if not m:
@@ -102,6 +134,9 @@ def main():
     for p in problems:
         print(f"  {p}")
     failed = bool(problems)
+    if entry.get("result") != "OK":
+        print(f"  FAIL: meson result is {entry.get('result')!r}, expected 'OK'")
+        failed = True
     if plan is None:
         print("  FAIL: no TAP plan line (1..N) in the test's stdout")
         failed = True

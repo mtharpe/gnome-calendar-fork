@@ -984,9 +984,9 @@ static void
 update_meetings_models (GcalConferenceSettings *self)
 {
   GHashTableIter iter;
-  gpointer key;
+  gpointer key, value;
   g_hash_table_iter_init (&iter, self->meetings);
-  while (g_hash_table_iter_next (&iter, &key, NULL))
+  while (g_hash_table_iter_next (&iter, &key, &value))
     {
       gboolean found = FALSE;
       for (guint i = 0; self->connections && !found && i < g_list_model_get_n_items (self->connections); i++)
@@ -995,7 +995,10 @@ update_meetings_models (GcalConferenceSettings *self)
           found = !g_strcmp0 (gcal_conference_connection_get_uuid (connection), key);
         }
       if (!found)
-        g_hash_table_iter_remove (&iter);
+        {
+          gcal_conference_meetings_cancel (GCAL_CONFERENCE_MEETINGS (value));
+          g_hash_table_iter_remove (&iter);
+        }
     }
   for (guint i = 0; self->manager && self->connections && i < g_list_model_get_n_items (self->connections); i++)
     {
@@ -1009,6 +1012,69 @@ update_meetings_models (GcalConferenceSettings *self)
       g_ptr_array_add (self->check_queue, g_strdup (uuid));
     }
   pump_checks (self);
+}
+static gboolean
+provider_has_identity (GcalConferenceSettings *self,
+                       const char             *provider_id)
+{
+  if (!self->connections)
+    return FALSE;
+
+  for (guint i = 0; i < g_list_model_get_n_items (self->connections); i++)
+    {
+      g_autoptr (GcalConferenceConnection) connection = g_list_model_get_item (self->connections, i);
+      if (g_strcmp0 (gcal_conference_connection_get_provider (connection), provider_id) == 0)
+        return TRUE;
+    }
+
+  return FALSE;
+}
+static char *
+connect_row_subtitle (GcalConferenceSettings *self,
+                      const char             *provider_id,
+                      GcalConferenceProvider *provider,
+                      gboolean                enabled,
+                      gboolean                hosting)
+{
+  if (provider && GCAL_IS_CONFERENCE_CALENDAR_SERVICE (provider))
+    return g_strdup (hosting ? _ ("Uses the selected calendar’s Google or Microsoft sign-in from Online Accounts.")
+                             : _ ("Workstation sign-in is available. Meeting creation is awaiting verification."));
+
+  /* Signing in again on the same service row adds another account, so say so
+   * once the first identity exists. */
+  if (enabled && hosting && provider_has_identity (self, provider_id))
+    return g_strdup_printf (_ ("Connect another %s account"),
+                            gcal_conference_ui_provider_name (provider_id));
+
+  return g_strdup (enabled
+                     ? (hosting ? _ ("Connect a verified conference identity")
+                                : _ ("Sign-in is available. Meeting creation is not available yet."))
+                     : (g_str_equal (CONFERENCE_AUTH_MODE, "local")
+                          ? _ ("Local sign-in for this service is not available yet.")
+                          : _ ("This service is not enabled in this build of Calendar.")));
+}
+static void
+update_connect_rows (GcalConferenceSettings *self)
+{
+  if (!self->manager || !self->service_rows)
+    return;
+
+  for (guint i = 0; i < self->service_rows->len; i++)
+    {
+      GtkWidget *row = g_ptr_array_index (self->service_rows, i);
+      const char *provider_id = g_object_get_data (G_OBJECT (row), "provider-id");
+
+      if (!provider_id)
+        continue;
+
+      GcalConferenceProvider *provider = gcal_conference_manager_get_provider (self->manager, provider_id);
+      g_autofree char *subtitle = connect_row_subtitle (self,
+                                                        provider_id,
+                                                        provider,
+                                                        gcal_conference_manager_can_connect (self->manager, provider_id),
+                                                        provider && (gcal_conference_provider_get_capabilities (provider) & GCAL_CONFERENCE_CAPABILITY_CREATE));
+      adw_action_row_set_subtitle (ADW_ACTION_ROW (row), subtitle);
+    }
 }
 static void
 rebuild_your_accounts (GcalConferenceSettings *self)
@@ -1041,6 +1107,7 @@ rebuild_your_accounts (GcalConferenceSettings *self)
 static void
 refresh_your_accounts (GcalConferenceSettings *self)
 {
+  update_connect_rows (self);
   update_meetings_models (self);
   guint n = self->manager && self->connections ? g_list_model_get_n_items (self->connections) : 0;
   gboolean same = n == self->account_list_rows->len;
@@ -1085,6 +1152,7 @@ on_calendars_changed (GcalConferenceSettings *self)
 static void
 on_closed (GcalConferenceSettings *self)
 {
+  g_clear_handle_id (&self->refresh_source, g_source_remove);
   if (self->cancellable)
     g_cancellable_cancel (self->cancellable);
 }
@@ -1092,6 +1160,7 @@ static void
 gcal_conference_settings_dispose (GObject *object)
 {
   GcalConferenceSettings *self = GCAL_CONFERENCE_SETTINGS (object);
+  g_clear_handle_id (&self->refresh_source, g_source_remove);
   if (self->cancellable)
     g_cancellable_cancel (self->cancellable);
   if (self->manager)
@@ -1188,13 +1257,8 @@ gcal_conference_settings_new (GcalConferenceManager *manager)
       adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), gcal_conference_ui_provider_name (id));
       GcalConferenceProvider *provider = gcal_conference_manager_get_provider (manager, id);
       gboolean hosting = provider && (gcal_conference_provider_get_capabilities (provider) & GCAL_CONFERENCE_CAPABILITY_CREATE);
-      adw_action_row_set_subtitle (ADW_ACTION_ROW (row), provider && GCAL_IS_CONFERENCE_CALENDAR_SERVICE (provider)
-          ? (hosting ? _ ("Uses the selected calendar’s Google or Microsoft sign-in from Online Accounts.")
-              : _ ("Workstation sign-in is available. Meeting creation is awaiting verification."))
-          : enabled ? (hosting ? _ ("Connect a verified conference identity")
-          : _ ("Sign-in is available. Meeting creation is not available yet."))
-          : g_str_equal (CONFERENCE_AUTH_MODE, "local") ? _ ("Local sign-in for this service is not available yet.")
-          : _ ("This service is not enabled in this build of Calendar."));
+      g_autofree char *subtitle = connect_row_subtitle (self, id, provider, enabled, hosting);
+      adw_action_row_set_subtitle (ADW_ACTION_ROW (row), subtitle);
       adw_action_row_set_subtitle_lines (ADW_ACTION_ROW (row), 0);
       GtkWidget *icon = gtk_image_new_from_icon_name ("camera-video-symbolic");
       adw_action_row_add_prefix (ADW_ACTION_ROW (row), icon);

@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <stdlib.h>
+
 #include "gcal-application.h"
 #include "gcal-calendar-combo-row.h"
 #include "gcal-calendar-row.h"
@@ -1151,7 +1153,7 @@ dialog_plain_split_waits_for_reconnect (Fixture *f, gconstpointer data)
     }
   g_assert_false (gcal_event_editor_dialog_is_saving (dialog));
   while (g_main_context_iteration (NULL, FALSE)) ;
-  const char *warning = "The series was split, but its future meetings are in UTC and will move by an hour at the next clock change. Open the first of them and set its time zone.";
+  const char *warning = "The series was split, but its future meetings are in UTC. They will move by an hour at the next clock change. Open the first of them and set its time zone.";
   if (mode == 2)
     {
       GObject *section = gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "conference_section");
@@ -2380,10 +2382,344 @@ service_row_chooses_named_connection (Fixture *f, gconstpointer unused)
   g_assert_cmpint (none->kind, ==, GCAL_CONFERENCE_CHOICE_NONE);
 }
 
+static void
+invitation_switch_calendar_after_failed_save_updates_organizer (Fixture *f, gconstpointer unused)
+{
+  g_autoptr (GcalApplication) application = gcal_application_new ();
+  g_application_set_default (G_APPLICATION (application));
+  GtkWindow *window = GTK_WINDOW (adw_window_new ());
+  gtk_window_present (window);
+  g_autoptr (GcalEventEditorDialog) dialog = GCAL_EVENT_EDITOR_DIALOG (g_object_ref_sink (gcal_event_editor_dialog_new ()));
+  gcal_event_editor_dialog_present_event (dialog, GTK_WIDGET (window), f->event, TRUE);
+  if (gcal_test_calendar_transport.identity_task)
+    {
+      gcal_test_calendar_complete_identity ("first-organizer@example.org");
+      while (g_main_context_iteration (NULL, FALSE)) ;
+    }
+  GcalAttendeesSection *section = GCAL_ATTENDEES_SECTION (gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "attendees_section"));
+  g_assert_true (gcal_attendees_section_add_email (section, "guest@example.org", NULL));
+  gcal_test_calendar_transport.scheduling_enabled = TRUE;
+
+  /* First save attempt on calendar A fails during create after applying organizer A. */
+  gtk_widget_activate_action (GTK_WIDGET (dialog), "event-editor.save", NULL);
+  while (!gcal_test_calendar_transport.create_task)
+    {
+      if (gcal_test_calendar_transport.identity_task)
+        gcal_test_calendar_complete_identity ("first-organizer@example.org");
+      g_main_context_iteration (NULL, TRUE);
+    }
+  gcal_test_calendar_complete_create (NULL);
+  while (gcal_event_editor_dialog_is_saving (dialog))
+    g_main_context_iteration (NULL, TRUE);
+
+  /* Switch target calendar to B and save again without re-editing participants. */
+  GcalCalendarComboRow *picker = GCAL_CALENDAR_COMBO_ROW (gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "calendar_combo_row"));
+  gcal_calendar_combo_row_set_calendar (picker, f->b);
+  if (gcal_test_calendar_transport.identity_task)
+    {
+      gcal_test_calendar_complete_identity ("second-organizer@example.org");
+      while (g_main_context_iteration (NULL, FALSE)) ;
+    }
+  guint creates_before = gcal_test_calendar_transport.creates;
+  gtk_widget_activate_action (GTK_WIDGET (dialog), "event-editor.save", NULL);
+  while (gcal_test_calendar_transport.creates == creates_before)
+    {
+      if (gcal_test_calendar_transport.identity_task)
+        gcal_test_calendar_complete_identity ("second-organizer@example.org");
+      g_main_context_iteration (NULL, TRUE);
+    }
+
+  /* ORGANIZER must now match calendar B's organizer identity, not stale A. */
+  ICalComponent *actual = gcal_test_calendar_transport.created_component;
+  ICalProperty *organizer = i_cal_component_get_first_property (actual, I_CAL_ORGANIZER_PROPERTY);
+  g_assert_nonnull (organizer);
+  g_assert_cmpstr (i_cal_property_get_organizer (organizer), ==, "mailto:second-organizer@example.org");
+  g_object_unref (organizer);
+
+  gcal_test_calendar_complete_create ("switched-invitation@example.org");
+  while (gcal_event_editor_dialog_is_saving (dialog))
+    g_main_context_iteration (NULL, TRUE);
+  gtk_window_destroy (window);
+  while (pending_proxy_requests)
+    g_main_context_iteration (NULL, TRUE);
+  g_application_set_default (NULL);
+}
+
+static GtkWidget *
+find_button_by_icon (GtkWidget *root, const char *icon_name)
+{
+  if (GTK_IS_BUTTON (root) && g_strcmp0 (gtk_button_get_icon_name (GTK_BUTTON (root)), icon_name) == 0)
+    return root;
+  for (GtkWidget *child = gtk_widget_get_first_child (root); child; child = gtk_widget_get_next_sibling (child))
+    {
+      GtkWidget *found = find_button_by_icon (child, icon_name);
+      if (found)
+        return found;
+    }
+  return NULL;
+}
+
+static void
+attendees_section_clears_error_on_new_event (Fixture *f, gconstpointer unused)
+{
+  g_autoptr (GcalApplication) application = gcal_application_new ();
+  g_application_set_default (G_APPLICATION (application));
+  GtkWindow *window = GTK_WINDOW (adw_window_new ());
+  gtk_window_present (window);
+  g_autoptr (GcalEventEditorDialog) dialog = GCAL_EVENT_EDITOR_DIALOG (g_object_ref_sink (gcal_event_editor_dialog_new ()));
+  gcal_event_editor_dialog_present_event (dialog, GTK_WIDGET (window), f->event, TRUE);
+  GcalAttendeesSection *section = GCAL_ATTENDEES_SECTION (gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "attendees_section"));
+  GtkWidget *email_entry = GTK_WIDGET (gtk_widget_get_template_child (GTK_WIDGET (section), GCAL_TYPE_ATTENDEES_SECTION, "email_entry"));
+  g_assert_nonnull (email_entry);
+  GtkWidget *add_button = find_button_by_icon (email_entry, "list-add-symbolic");
+  g_assert_nonnull (add_button);
+
+  /* Trigger an invalid-email error state. */
+  gtk_editable_set_text (GTK_EDITABLE (email_entry), "not-an-email");
+  g_signal_emit_by_name (add_button, "clicked");
+  g_assert_true (gtk_widget_has_css_class (email_entry, "error"));
+
+  /* Reopening the editor on another event must clear the error class and message. */
+  g_autoptr (GcalEvent) second = new_event_from_header_button (f);
+  gcal_event_editor_dialog_present_event (dialog, GTK_WIDGET (window), second, TRUE);
+  g_assert_false (gtk_widget_has_css_class (email_entry, "error"));
+  g_assert_cmpstr (adw_preferences_group_get_description (ADW_PREFERENCES_GROUP (section)),
+                   ==, "Invitations are sent when you save the event.");
+
+  adw_dialog_force_close (ADW_DIALOG (dialog));
+  gtk_window_destroy (window);
+  while (pending_proxy_requests)
+    g_main_context_iteration (NULL, TRUE);
+  g_application_set_default (NULL);
+}
+
+/* The RRULE as libical renders it, for comparing an event's rule before and
+ * after a load or a save. */
+static gchar *
+ical_rrule_value (ICalComponent *ical)
+{
+  ICalProperty *rrule = i_cal_component_get_first_property (ical, I_CAL_RRULE_PROPERTY);
+  gchar *value = NULL;
+
+  if (rrule)
+    {
+      value = i_cal_property_get_value_as_string (rrule);
+      g_object_unref (rrule);
+    }
+
+  return value;
+}
+
+static gchar *
+event_rrule_value (GcalEvent *event)
+{
+  return ical_rrule_value (e_cal_component_get_icalcomponent (gcal_event_get_component (event)));
+}
+
+/* Review focus 1: a recurrence the Repeat combo cannot express is shown as
+ * GCAL_RECURRENCE_OTHER, with no end-repeat, occurrence-count or until row, so
+ * opening it cannot rewrite the raw rule. Hourly repetition is valid iCalendar
+ * outside the combo's Daily/Friday/Weekly/Monthly/Yearly choices, so it maps to
+ * GCAL_RECURRENCE_OTHER. A positioned BYDAY rule (FREQ=MONTHLY;BYDAY=2TU,4TU)
+ * still parses as Monthly in gcal_recurrence_parse_recurrence_rules() (mapping
+ * it to OTHER is a follow-up), so keeps-count-and-until below checks that such
+ * a rule survives opening and saving byte-identical. */
+static void
+schedule_section_custom_frequency_hides_limits (Fixture *f, gconstpointer unused)
+{
+  const char *ics = "BEGIN:VEVENT\r\nUID:custom-frequency@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "DTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\n"
+    "RRULE:FREQ=HOURLY;INTERVAL=3;COUNT=18\r\nSUMMARY:Custom\r\nEND:VEVENT\r\n";
+  g_autoptr (GcalApplication) application = gcal_application_new ();
+  g_application_set_default (G_APPLICATION (application));
+  GtkWindow *window = GTK_WINDOW (adw_window_new ());
+  gtk_window_present (window);
+  g_autoptr (ECalComponent) component = e_cal_component_new_from_string (ics);
+  g_autofree gchar *original_rule = ical_rrule_value (e_cal_component_get_icalcomponent (component));
+  g_autoptr (GcalEvent) event = gcal_event_new (f->a, component, NULL);
+  g_autoptr (GcalEventEditorDialog) dialog = GCAL_EVENT_EDITOR_DIALOG (g_object_ref_sink (gcal_event_editor_dialog_new ()));
+  gcal_event_editor_dialog_present_event (dialog, GTK_WIDGET (window), event, FALSE);
+
+  GtkWidget *schedule = GTK_WIDGET (gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "schedule_section"));
+  GtkWidget *repeat = GTK_WIDGET (gtk_widget_get_template_child (schedule, GCAL_TYPE_SCHEDULE_SECTION, "repeat_combo"));
+  GtkWidget *duration = GTK_WIDGET (gtk_widget_get_template_child (schedule, GCAL_TYPE_SCHEDULE_SECTION, "repeat_duration_combo"));
+  GtkWidget *occurrences = GTK_WIDGET (gtk_widget_get_template_child (schedule, GCAL_TYPE_SCHEDULE_SECTION, "number_of_occurrences_row"));
+  GtkWidget *until = GTK_WIDGET (gtk_widget_get_template_child (schedule, GCAL_TYPE_SCHEDULE_SECTION, "until_date_row"));
+
+  g_assert_cmpuint (adw_combo_row_get_selected (ADW_COMBO_ROW (repeat)), ==, GCAL_RECURRENCE_OTHER);
+  g_assert_cmpuint (g_list_model_get_n_items (adw_combo_row_get_model (ADW_COMBO_ROW (repeat))), ==, GCAL_RECURRENCE_OTHER + 1);
+  g_assert_false (gtk_widget_get_visible (duration));
+  g_assert_false (gtk_widget_get_visible (occurrences));
+  g_assert_false (gtk_widget_get_visible (until));
+
+  /* Opening the series does not rewrite its raw rule. */
+  g_autofree gchar *loaded_rule = event_rrule_value (gcal_event_editor_dialog_get_event (dialog));
+  g_assert_cmpstr (loaded_rule, ==, original_rule);
+
+  adw_dialog_force_close (ADW_DIALOG (dialog));
+  gtk_window_destroy (window);
+  while (pending_proxy_requests) g_main_context_iteration (NULL, TRUE);
+  g_application_set_default (NULL);
+}
+
+/* Review focus 1 and 2: the until date and occurrence count of an existing
+ * series, and a positioned BYDAY rule the Repeat combo shows as Monthly,
+ * survive opening and saving it. Editing only the title must send the series
+ * back with a byte-identical RRULE. */
+static void
+schedule_section_keeps_count_and_until (Fixture *f, gconstpointer unused)
+{
+  const char *rules[] = { "FREQ=WEEKLY;COUNT=5", "FREQ=WEEKLY;UNTIL=20261231T235959Z",
+                          "FREQ=MONTHLY;BYDAY=2TU,4TU", "FREQ=MONTHLY;COUNT=6;BYDAY=2TU,4TU" };
+
+  for (guint i = 0; i < G_N_ELEMENTS (rules); i++)
+    {
+      guint updates_before = gcal_test_calendar_transport.updates;
+      guint creates_before = gcal_test_calendar_transport.creates;
+      g_autofree char *ics = g_strdup_printf ("BEGIN:VEVENT\r\nUID:keeps-limit@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+        "DTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\nRRULE:%s\r\nSUMMARY:Series\r\nEND:VEVENT\r\n", rules[i]);
+      g_autoptr (GcalApplication) application = gcal_application_new ();
+      g_application_set_default (G_APPLICATION (application));
+      GtkWindow *window = GTK_WINDOW (adw_window_new ());
+      gtk_window_present (window);
+      g_autoptr (ECalComponent) component = e_cal_component_new_from_string (ics);
+      g_autofree gchar *original_rule = ical_rrule_value (e_cal_component_get_icalcomponent (component));
+      g_autoptr (GcalEvent) event = gcal_event_new (f->a, component, NULL);
+      g_autoptr (GcalEventEditorDialog) dialog = GCAL_EVENT_EDITOR_DIALOG (g_object_ref_sink (gcal_event_editor_dialog_new ()));
+      gcal_event_editor_dialog_present_event (dialog, GTK_WIDGET (window), event, FALSE);
+
+      /* Opening the series does not rewrite its raw rule. */
+      g_autofree gchar *loaded_rule = event_rrule_value (gcal_event_editor_dialog_get_event (dialog));
+      g_assert_cmpstr (loaded_rule, ==, original_rule);
+
+      /* A title-only edit forces a save; it must not touch the recurrence. */
+      gcal_event_set_summary (gcal_event_editor_dialog_get_event (dialog), "Renamed series");
+      g_assert_true (gtk_widget_activate_action (GTK_WIDGET (dialog), "event-editor.save", NULL));
+      answer_recurrence (GCAL_RECURRENCE_MOD_THIS_AND_FUTURE);
+
+      gint64 deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+      while (gcal_test_calendar_transport.updates == updates_before &&
+             gcal_test_calendar_transport.creates == creates_before &&
+             g_get_monotonic_time () < deadline)
+        {
+          if (gcal_test_calendar_transport.identity_task)
+            gcal_test_calendar_complete_identity ("organizer@example.org");
+          if (gcal_test_calendar_transport.lookup_task)
+            gcal_test_calendar_complete_lookup (ics);
+          g_main_context_iteration (NULL, FALSE);
+        }
+
+      g_assert_cmpuint (gcal_test_calendar_transport.creates, ==, creates_before);
+      g_assert_cmpuint (gcal_test_calendar_transport.updates, ==, updates_before + 1);
+      g_autofree gchar *saved_rule = ical_rrule_value (gcal_test_calendar_transport.updated_component);
+      g_assert_cmpstr (saved_rule, ==, original_rule);
+
+      gcal_test_calendar_complete_update (TRUE);
+      while (gcal_event_editor_dialog_is_saving (dialog)) g_main_context_iteration (NULL, TRUE);
+      gtk_window_destroy (window);
+      while (pending_proxy_requests) g_main_context_iteration (NULL, TRUE);
+      g_application_set_default (NULL);
+    }
+}
+
+/* Save can run while the end-repeat date entry still has focus. A date typed
+ * there has not reached the model yet; commit() must parse it instead of
+ * letting refresh() overwrite the entry and saving the old UNTIL. */
+static void
+schedule_section_commits_until_without_focus_change (Fixture *f, gconstpointer unused)
+{
+  const char *ics = "BEGIN:VEVENT\r\nUID:typed-until@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "DTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\n"
+    "RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z\r\nSUMMARY:Series\r\nEND:VEVENT\r\n";
+  guint updates_before = gcal_test_calendar_transport.updates;
+  guint creates_before = gcal_test_calendar_transport.creates;
+  g_autoptr (GcalApplication) application = gcal_application_new ();
+  g_application_set_default (G_APPLICATION (application));
+  GtkWindow *window = GTK_WINDOW (adw_window_new ());
+  gtk_window_present (window);
+  g_autoptr (ECalComponent) component = e_cal_component_new_from_string (ics);
+  g_autoptr (GcalEvent) event = gcal_event_new (f->a, component, NULL);
+  g_autoptr (GcalEventEditorDialog) dialog = GCAL_EVENT_EDITOR_DIALOG (g_object_ref_sink (gcal_event_editor_dialog_new ()));
+  gcal_event_editor_dialog_present_event (dialog, GTK_WIDGET (window), event, FALSE);
+  while (g_main_context_iteration (NULL, FALSE)) ;
+
+  GtkWidget *schedule = GTK_WIDGET (gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "schedule_section"));
+  GtkWidget *until = GTK_WIDGET (gtk_widget_get_template_child (schedule, GCAL_TYPE_SCHEDULE_SECTION, "until_date_row"));
+  g_assert_true (gtk_widget_get_visible (until));
+
+  /* Type a new end-repeat date, then Save without moving focus out of the
+   * entry: the typed date must still reach the saved RRULE. */
+  gtk_editable_set_text (GTK_EDITABLE (until), "01/15/2027");
+  gcal_event_set_summary (gcal_event_editor_dialog_get_event (dialog), "Renamed series");
+  g_assert_true (gtk_widget_activate_action (GTK_WIDGET (dialog), "event-editor.save", NULL));
+  answer_recurrence (GCAL_RECURRENCE_MOD_THIS_AND_FUTURE);
+
+  gint64 deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+  while (gcal_test_calendar_transport.updates == updates_before &&
+         gcal_test_calendar_transport.creates == creates_before &&
+         g_get_monotonic_time () < deadline)
+    {
+      if (gcal_test_calendar_transport.identity_task)
+        gcal_test_calendar_complete_identity ("organizer@example.org");
+      if (gcal_test_calendar_transport.lookup_task)
+        gcal_test_calendar_complete_lookup (ics);
+      g_main_context_iteration (NULL, FALSE);
+    }
+
+  g_assert_cmpuint (gcal_test_calendar_transport.creates, ==, creates_before);
+  g_assert_cmpuint (gcal_test_calendar_transport.updates, ==, updates_before + 1);
+  g_autofree gchar *saved_rule = ical_rrule_value (gcal_test_calendar_transport.updated_component);
+  g_assert_nonnull (saved_rule);
+  g_assert_nonnull (strstr (saved_rule, "UNTIL=20270115"));
+  g_assert_null (strstr (saved_rule, "20261231"));
+
+  gcal_test_calendar_complete_update (TRUE);
+  while (gcal_event_editor_dialog_is_saving (dialog)) g_main_context_iteration (NULL, TRUE);
+  gtk_window_destroy (window);
+  while (pending_proxy_requests) g_main_context_iteration (NULL, TRUE);
+  g_application_set_default (NULL);
+}
+
+/* GTK asks a height-for-width label for its width at a height of 0 while a
+ * dialog window is first allocated, and libadwaita owns that probe. It is a
+ * layout question with no answer, not a failure of the editor, and which
+ * subtest sees it depends on timing. gtk_test_init makes every warning fatal;
+ * report this one and keep the rest fatal. */
+static void
+tolerate_layout_probe_handler (const gchar   *domain,
+                               GLogLevelFlags level,
+                               const gchar   *message,
+                               gpointer       data)
+{
+  if ((level & G_LOG_LEVEL_WARNING) != 0 &&
+      g_strcmp0 (domain, "Gtk") == 0 &&
+      message != NULL &&
+      strstr (message, "Trying to measure GtkLabel") != NULL &&
+      strstr (message, "for width of 0") != NULL)
+    {
+      g_test_message ("Tolerated layout probe: %s", message);
+      return;
+    }
+
+  g_log_default_handler (domain, level, message, data);
+
+  if ((level & G_LOG_LEVEL_WARNING) != 0)
+    abort ();
+}
+
 int
 main (int argc, char **argv)
 {
+  GLogLevelFlags fatal;
+
   gtk_test_init (&argc, &argv, NULL);
+
+  fatal = g_log_set_always_fatal (0);
+  g_log_set_always_fatal (fatal & ~G_LOG_LEVEL_WARNING);
+  g_log_set_default_handler (tolerate_layout_probe_handler, NULL);
+  g_test_add ("/schedule-section/custom-frequency-hides-limits", Fixture, NULL, setup, schedule_section_custom_frequency_hides_limits, teardown);
+  g_test_add ("/schedule-section/keeps-count-and-until", Fixture, NULL, setup, schedule_section_keeps_count_and_until, teardown);
+  g_test_add ("/schedule-section/commits-until-without-focus-change", Fixture, NULL, setup, schedule_section_commits_until_without_focus_change, teardown);
   g_test_add ("/conference-editor/series-until-time-only-fixed-cutoff", Fixture, GUINT_TO_POINTER (3), setup, dialog_series_week_boundaries, teardown);
   g_test_add ("/conference-editor/owned-series-future-from-first-title-is-all", Fixture, GINT_TO_POINTER (FALSE), setup, dialog_owned_series_future_from_first_is_all, teardown);
   g_test_add ("/conference-editor/plain-split-offline-not-saved", Fixture, NULL, setup, dialog_plain_split_offline_not_saved, teardown);
@@ -2471,5 +2807,7 @@ main (int argc, char **argv)
   g_test_add ("/conference-editor/one-off-conflict-not-called-repeating", Fixture, NULL, setup, one_off_conflict_not_called_repeating, teardown);
   g_test_add ("/conference-editor/dialog-calendar-selection", Fixture, NULL, setup, dialog_calendar_selection_refreshes_conferences, teardown);
   g_test_add ("/conference-editor/unshown-editor-is-freed", Fixture, NULL, setup, unshown_editor_is_freed, teardown);
+  g_test_add ("/conference-editor/invitation-switch-calendar-updates-organizer", Fixture, NULL, setup, invitation_switch_calendar_after_failed_save_updates_organizer, teardown);
+  g_test_add ("/conference-editor/attendees-section-clears-error-on-new-event", Fixture, NULL, setup, attendees_section_clears_error_on_new_event, teardown);
   return g_test_run ();
 }

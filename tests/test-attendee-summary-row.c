@@ -74,6 +74,7 @@ static void
 row_releases_its_models (void)
 {
   GtkWidget *window = gtk_window_new ();
+  GtkWidget *list = gtk_list_box_new ();
   GtkWidget *row;
 
   capture_models = TRUE;
@@ -83,7 +84,9 @@ row_releases_its_models (void)
   g_assert_nonnull (captured_store);
   g_assert_nonnull (captured_model);
 
-  gtk_window_set_child (GTK_WINDOW (window), row);
+  /* AdwActionRow subclasses may only be placed into a GtkListBox. */
+  gtk_list_box_append (GTK_LIST_BOX (list), row);
+  gtk_window_set_child (GTK_WINDOW (window), list);
   gtk_window_destroy (GTK_WINDOW (window));
   while (g_main_context_iteration (NULL, FALSE))
     ;
@@ -142,6 +145,65 @@ row_releases_loaded_attendees (void)
   g_assert_null (second);
 }
 
+static void
+on_row_notify (GObject    *object,
+               GParamSpec *pspec,
+               gpointer    user_data)
+{
+  guint *counts = user_data;
+
+  if (g_strcmp0 (pspec->name, "attendees") == 0)
+    counts[0]++;
+  else if (g_strcmp0 (pspec->name, "num-accepted") == 0)
+    counts[1]++;
+}
+
+static void
+row_clears_subtitle_and_counts_on_null_attendees (void)
+{
+  GtkWidget *group = g_object_ref_sink (adw_preferences_group_new ());
+  GtkWidget *row = g_object_new (GCAL_TYPE_ATTENDEE_SUMMARY_ROW, NULL);
+  g_autoptr (GListStore) input = g_list_store_new (GCAL_TYPE_EVENT_ATTENDEE);
+  ECalComponentAttendee *raw = e_cal_component_attendee_new ();
+  g_autoptr (GcalEventAttendee) accepted = NULL;
+  guint notify_counts[2] = { 0, 0 };
+  guint num_accepted = 0;
+
+  e_cal_component_attendee_set_value (raw, "mailto:accepted@example.invalid");
+  e_cal_component_attendee_set_partstat (raw, I_CAL_PARTSTAT_ACCEPTED);
+  accepted = gcal_event_attendee_new (raw);
+  e_cal_component_attendee_free (raw);
+  g_list_store_append (input, accepted);
+
+  adw_preferences_group_add (ADW_PREFERENCES_GROUP (group), row);
+  g_signal_connect (row, "notify", G_CALLBACK (on_row_notify), notify_counts);
+
+  g_object_set (row, "attendees", input, NULL);
+  g_object_get (row, "num-accepted", &num_accepted, NULL);
+  g_assert_cmpuint (num_accepted, ==, 1);
+  g_assert_nonnull (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)));
+  g_assert_cmpstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)), !=, "");
+  /* PROP_ATTENDEES is writable-only; notify_summary_changed() must not notify it. */
+  g_assert_cmpuint (notify_counts[0], ==, 0);
+  g_assert_cmpuint (notify_counts[1], ==, 1);
+
+  notify_counts[0] = 0;
+  notify_counts[1] = 0;
+  g_object_set (row, "attendees", NULL, NULL);
+  g_object_get (row, "num-accepted", &num_accepted, NULL);
+  g_assert_cmpuint (num_accepted, ==, 0);
+  {
+    const gchar *subtitle = adw_action_row_get_subtitle (ADW_ACTION_ROW (row));
+    g_assert_true (!subtitle || !*subtitle);
+  }
+  g_assert_cmpuint (notify_counts[0], ==, 0);
+  g_assert_cmpuint (notify_counts[1], ==, 1);
+
+  g_object_unref (group);
+  while (g_main_context_iteration (NULL, FALSE))
+    ;
+}
+
 int
 main (int argc, char **argv)
 {
@@ -155,6 +217,7 @@ main (int argc, char **argv)
 
   g_test_add_func ("/attendee-summary-row/releases-models", row_releases_its_models);
   g_test_add_func ("/attendee-summary-row/releases-loaded-attendees", row_releases_loaded_attendees);
+  g_test_add_func ("/attendee-summary-row/clears-on-null-attendees", row_clears_subtitle_and_counts_on_null_attendees);
 
   status = g_test_run ();
   g_application_set_default (NULL);

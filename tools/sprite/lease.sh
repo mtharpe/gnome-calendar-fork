@@ -21,6 +21,12 @@ die() { echo "lease: $*" >&2; exit 2; }
 [[ $stale_h =~ ^[1-9][0-9]{0,2}$ ]] || die "SPRITE_LOCK_STALE_HOURS must be 1..999 hours"
 valid_token() { [[ ${1:-} =~ ^[0-9a-f]{32}$ ]] || die "bad token"; }
 valid_sha() { [[ ${1:-} =~ ^([0-9a-f]{40}|setup)$ ]] || die "bad commit id: ${1:-}"; }
+valid_src() {
+    local p=${1:-}
+    [ -n "$p" ] || die "SPRITE_SRC_DIR is empty"
+    case "$p/" in */../*|*/./*) die "unsafe SPRITE_SRC_DIR: $p" ;; esac
+    [[ $p =~ ^(/srv/src|/tmp)/[^/]+(/[^/]+)*$ ]] || die "unsafe SPRITE_SRC_DIR: $p"
+}
 iso() { if [[ ${1:-} =~ ^[0-9]+$ ]]; then date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; else echo '?'; fi; }
 
 # key=value records; values are read back literally, never sourced.
@@ -83,7 +89,8 @@ extract)
     id=$(git get-tar-commit-id < "$tmp" || true)
     [ "$id" = "$3" ] || die "archive commit '$id' differs from the sent $3"
     # Forget the previous commit first: a tree left half-extracted must never report it.
-    rm -f "$sent"; rm -rf "$src"; mkdir -p "$src"; tar -x -C "$src" -f "$tmp"
+    valid_src "$src"
+    rm -f "$sent"; rm -rf -- "$src"; mkdir -p "$src"; tar -x -C "$src" -f "$tmp"
     write_record "$sent" sha "$3" archive_sha256 "$4" owner "$(get "$lease" owner)" sent_at "$(date +%s)"
     refresh "$2" sent
     echo "tree replaced with $3: $(find "$src" -type f | wc -l) files, .git: $([ -e "$src/.git" ] && echo present || echo none)" ;;

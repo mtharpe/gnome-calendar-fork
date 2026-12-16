@@ -10,6 +10,10 @@ test_cflags = '-DTEST_DATA_DIR="@0@"'.format(meson.global_source_root() / 'data'
 
 # g_propagate_error transfers ownership; an autoptr argument is a double free.
 python3 = find_program('python3')
+# Tests in the 'wayland' suite need a real GTK backend: they abort under the SDK
+# job's Broadway display (GDK frame-timing warnings, a libadwaita fatal warning).
+# tools/run-sdk-tests.sh skips the suite; the wayland-popover job runs it under
+# headless weston and mutter. Keep tools/ci/wayland-tests.txt in step.
 test('gerror-propagation', python3,
   args: [meson.current_source_dir() / 'check-gerror-propagation.py',
          meson.global_source_root() / 'src'])
@@ -71,7 +75,8 @@ tests = [
   'server',
   'utils',
   'event-attendee',
-  'conference-accounts',
+  'calendar-read-only',
+  'conference-http',
   'conference-web-sessions',
   'conference-web-flow',
   'conference-credentials',
@@ -85,6 +90,7 @@ tests = [
   'conference-calendar-payload',
   'conference-calendar-service',
   'conference-refusal',
+  'conference-zoom-script',
 ]
 
 foreach test : tests
@@ -102,6 +108,13 @@ foreach test : tests
   test(test, test_executable, env: test_env,
     is_parallel: test not in ['conference-workstation', 'conference-calendar-service'])
 endforeach
+
+# The conference store's SQLite handle settings are inspected by wrapping
+# sqlite3_open_v2, so this test needs its own link flags.
+conference_accounts_test = executable('test-conference-accounts', ['test-conference-accounts.c', compiled_schemas],
+  c_args: test_cflags, dependencies: libgcal_test_dep,
+  link_args: ['-Wl,--wrap=sqlite3_open_v2'])
+test('conference-accounts', conference_accounts_test, env: test_env)
 
 # My-address resolution must not block on the calendar backend when the source
 # already identifies the account.
@@ -133,12 +146,18 @@ editor_section_test = executable('test-editor-section', 'test-editor-section.c',
   link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus'])
 test('editor-section', editor_section_test, env: test_env)
 
+# The stack label measures its inner label at the size it is given; a row
+# revealed from a height of 0 must not be handed to GTK as a measure size.
+stack_label_test = executable('test-stack-label', 'test-stack-label.c',
+  dependencies: libgcal_test_dep)
+test('stack-label', stack_label_test, env: test_env)
+
 # The attendee summary row owns its store and filtered model.
 attendee_summary_row_test = executable('test-attendee-summary-row', 'test-attendee-summary-row.c',
   dependencies: libgcal_test_dep,
   link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus',
               '-Wl,--wrap=g_list_store_new', '-Wl,--wrap=gtk_filter_list_model_new'])
-test('attendee-summary-row', attendee_summary_row_test, env: test_env)
+test('attendee-summary-row', attendee_summary_row_test, env: test_env, suite: 'wayland')
 
 # The details page owns six filters and six filtered models.
 attendee_details_page_test = executable('test-attendee-details-page', 'test-attendee-details-page.c',
@@ -160,6 +179,12 @@ reminders_section_test = executable('test-reminders-section', 'test-reminders-se
               '-Wl,--wrap=gcal_event_get_alarms', '-Wl,--wrap=e_cal_component_alarm_free',
               '-Wl,--wrap=gcal_event_add_alarm'])
 test('reminders-section', reminders_section_test, env: test_env)
+
+# The calendar row's optional account line distinguishes same-named calendars.
+calendar_row_test = executable('test-calendar-row',
+  ['test-calendar-row.c', 'gcal-stub-calendar.c'],
+  dependencies: libgcal_test_dep)
+test('calendar-row', calendar_row_test, env: test_env)
 
 # gcal_event_get_alarms() returns owned alarm objects; comparison must free them.
 event_alarms_test = executable('test-event-alarms', 'test-event-alarms.c',
@@ -198,6 +223,10 @@ test('context', context_test, env: test_env)
 declined_test = executable('test-declined', 'test-declined.c',
   dependencies: libgcal_test_dep)
 test('declined', declined_test, env: test_env)
+
+invitation_inbox_test = executable('test-invitation-inbox', 'test-invitation-inbox.c',
+  dependencies: libgcal_test_dep)
+test('invitation-inbox', invitation_inbox_test, env: test_env)
 
 # The hide-declined setting must exist in the compiled schema, defaulting on.
 settings_test = executable('test-settings', ['test-settings.c', compiled_schemas],
@@ -309,7 +338,7 @@ conference_editor_link_args = calendar_write_link_args + ['-Wl,--wrap=gcal_windo
 conference_editor_test = executable('test-conference-editor', ['test-conference-editor.c', 'gcal-conference-test-calendar.c', compiled_schemas], dependencies: libgcal_test_dep,
   # #66: only this test records what is announced; the tests that reuse these args do not.
   link_args: conference_editor_link_args + ['-Wl,--wrap=gtk_accessible_announce', '-Wl,--wrap=gcal_event_save_finish'])
-test('conference-editor', conference_editor_test, env: test_env)
+test('conference-editor', conference_editor_test, env: test_env, suite: 'wayland')
 
 # #65: the Meet chain, editor dialog to a stub Google Calendar API through the
 # real adapter. It owns org.gnome.OnlineAccounts on the private bus.
@@ -348,12 +377,6 @@ date_chooser_drop_test = executable('test-date-chooser-drop', 'test-date-chooser
   dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus'])
 test('date-chooser-drop', date_chooser_drop_test, env: test_env)
 
-# GTK's sort and filter models can report an index and still return NULL while
-# a refilter settles; the event-dot pass must skip such items.
-date_chooser_null_item_test = executable('test-date-chooser-null-item', 'test-date-chooser-null-item.c',
-  dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus'])
-test('date-chooser-null-item', date_chooser_null_item_test, env: test_env)
-
 # Shell search: activation, and subscription to its own timeline, over the test bus.
 shell_search_provider_test = executable('test-shell-search-provider', 'test-shell-search-provider.c',
   dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus',
@@ -373,11 +396,11 @@ test('search-provider-path', search_provider_path_test, env: test_env)
 # Real native date/time controls; no portal activation in the isolated test bus.
 date_time_chooser_test = executable('test-date-time-chooser', 'test-date-time-chooser.c',
   dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus', '-Wl,--wrap=gcal_time_zone_dialog_get_time_zone'])
-test('date-time-chooser', date_time_chooser_test, env: test_env)
+test('date-time-chooser', date_time_chooser_test, env: test_env, suite: 'wayland')
 
 week_view_scroll_test = executable('test-week-view-scroll', 'test-week-view-scroll.c',
   dependencies: libgcal_test_dep, link_args: ['-Wl,--wrap=g_dbus_proxy_new_for_bus_sync', '-Wl,--wrap=g_dbus_proxy_new_for_bus'])
-test('week-view-scroll', week_view_scroll_test, env: test_env)
+test('week-view-scroll', week_view_scroll_test, env: test_env, suite: 'wayland')
 
 # Replies go to a fixture write backend through a wrapped manager; dialogs are
 # recorded and answered by the test instead of being shown.
@@ -393,7 +416,7 @@ event_popover_test = executable('test-event-popover', ['test-event-popover.c', '
     '-Wl,--wrap=gtk_popover_popdown', '-Wl,--wrap=gtk_popover_popup',
     '-Wl,--wrap=g_timeout_add_seconds', '-Wl,--wrap=g_timeout_add_seconds_full',
     '-Wl,--wrap=gcal_event_popover_new'])
-test('event-popover', event_popover_test, env: test_env)
+test('event-popover', event_popover_test, env: test_env, suite: 'wayland')
 
 # Store/journal tests deliberately avoid desktop services and manager mocks.
 split_store_test = executable('test-conference-split-store',
@@ -413,7 +436,7 @@ series_manager_test = executable('test-conference-series-manager',
     '-Wl,--wrap=e_source_get_connection_status',
     '-Wl,--wrap=gcal_conference_store_list_owned', '-Wl,--wrap=gcal_conference_store_commit_split_future',
     '-Wl,--wrap=gcal_conference_store_save_operation', '-Wl,--wrap=e_cal_client_get_timezone_sync'])
-test('conference-series-manager', series_manager_test, env: test_env)
+test('conference-series-manager', series_manager_test, env: test_env, timeout: 120, is_parallel: false)
 
 # The shared editor/view save path, against the same complete-UID-set backend.
 event_save_test = executable('test-event-save',

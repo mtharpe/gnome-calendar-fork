@@ -99,6 +99,11 @@ gcal_conference_web_sessions_new (GFile *root, GError **error)
       g_set_error_literal (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE, "Conference session storage cannot be resolved");
       return NULL;
     }
+  /* Refuse a profile root whose physical parent others can write to: they
+   * could otherwise replace it between the checks and WebKit's use. */
+  g_autofree char *physical_parent = g_path_get_dirname (physical);
+  if (!gcal_conference_check_private_parent (physical_parent, error))
+    return NULL;
   g_free (canonical);
   canonical = g_steal_pointer (&physical);
   if (!roots)
@@ -167,17 +172,94 @@ gcal_conference_web_sessions_release (GcalConferenceWebSessions *self, const cha
   g_return_if_fail (profile && profile->busy);
   profile->busy = FALSE;
 }
+/* Removes @path and everything below it without following symlinks. */
+static gboolean
+remove_tree (const char *path)
+{
+  struct stat st;
+  gboolean ok = TRUE;
+  if (g_lstat (path, &st) != 0)
+    return errno == ENOENT;
+  if (S_ISDIR (st.st_mode))
+    {
+      g_autoptr (GDir) dir = g_dir_open (path, 0, NULL);
+      const char *name;
+      while (dir && (name = g_dir_read_name (dir)))
+        {
+          g_autofree char *child = g_build_filename (path, name, NULL);
+          ok = remove_tree (child) && ok;
+        }
+    }
+  return g_remove (path) == 0 && ok;
+}
+/* Forgets the identity's browser profile: the live session, its cookie
+ * database and everything else under its directory. WebKit may recreate files
+ * while the session lives, so the session is dropped first; if something else
+ * still holds it, nothing is removed and @error says so. */
+static gboolean
+purge_profile (GcalConferenceWebSessions *self, const char *uuid, GError **error)
+{
+  g_autofree char *directory = g_build_filename (self->root, uuid, NULL);
+  Profile *profile = g_hash_table_lookup (self->profiles, uuid);
+  if (profile)
+    {
+      GWeakRef weak;
+      g_weak_ref_init (&weak, profile->session);
+      g_clear_object (&profile->session);
+      g_autoptr (WebKitNetworkSession) alive = g_weak_ref_get (&weak);
+      g_weak_ref_clear (&weak);
+      if (alive)
+        {
+          /* Keep the identity registered with its still-live session. */
+          profile->session = g_steal_pointer (&alive);
+          g_set_error_literal (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT, "The conference browser profile is still in use");
+          return FALSE;
+        }
+      g_hash_table_remove (self->profiles, uuid);
+    }
+  if (remove_tree (directory))
+    return TRUE;
+  g_set_error_literal (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE, "The conference browser profile could not be removed");
+  return FALSE;
+}
+static gboolean
+complete_purge (gpointer data)
+{
+  GTask *task = data;
+  g_autoptr (GError) error = NULL;
+  GcalConferenceWebSessions *self = g_task_get_source_object (task);
+  g_autofree char *uuid = g_strdup (g_task_get_task_data (task));
+
+  gcal_conference_web_sessions_release (self, uuid);
+  if (purge_profile (self, uuid, &error))
+    g_task_return_boolean (task, TRUE);
+  else
+    g_task_return_error (task, g_steal_pointer (&error));
+  return G_SOURCE_REMOVE;
+}
 static void
 on_cleared (GObject *source, GAsyncResult *result, gpointer data)
 {
   g_autoptr (GTask) task = data;
   g_autoptr (GError) error = NULL;
+  GcalConferenceWebSessions *self = g_task_get_source_object (task);
+  g_autofree char *uuid = g_strdup (g_task_get_task_data (task));
   gboolean cleared = webkit_website_data_manager_clear_finish (WEBKIT_WEBSITE_DATA_MANAGER (source), result, &error);
-  gcal_conference_web_sessions_release (g_task_get_source_object (task), g_task_get_task_data (task));
-  if (cleared)
-    g_task_return_boolean (task, TRUE);
-  else
-    g_task_return_error (task, g_steal_pointer (&error));
+
+  if (!cleared)
+    {
+      gcal_conference_web_sessions_release (self, uuid);
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  /* Drop WebKitNetworkSession after WebKit's clear callback unwinds so
+   * purging does not finalize the session while WebKit frames still reference
+   * its WebsiteDataManager. */
+  GMainContext *context = g_task_get_context (task);
+  g_autoptr (GSource) idle = g_idle_source_new ();
+  g_source_set_callback (idle, complete_purge, g_steal_pointer (&task), g_object_unref);
+  g_source_attach (idle, context);
 }
 void
 gcal_conference_web_sessions_clear_async (GcalConferenceWebSessions *self, const char *uuid, GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)

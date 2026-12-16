@@ -116,7 +116,10 @@ on_checked (GObject *source, GAsyncResult *result, gpointer data)
   else if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
     status = GCAL_CONFERENCE_MEETING_UNCONFIRMED;
   else if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    status = GCAL_CONFERENCE_MEETING_UNCHECKED;
+    {
+      status = GCAL_CONFERENCE_MEETING_UNCHECKED;
+      g_hash_table_remove (self->attempted, item->key);
+    }
   else
     status = GCAL_CONFERENCE_MEETING_UNREACHABLE;
   g_hash_table_insert (self->status, g_strdup (item->key), GINT_TO_POINTER (status));
@@ -212,6 +215,7 @@ gcal_conference_meetings_cancel (GcalConferenceMeetings *self)
   CheckItem *item;
   while ((item = g_queue_pop_head (&self->queue)))
     {
+      g_hash_table_remove (self->attempted, item->key);
       if (item->task)
         g_task_return_new_error (item->task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Calendar check cancelled");
       check_item_free (item);
@@ -392,6 +396,10 @@ row_record (GcalConferenceMeetingsPage *self, GtkWidget *button)
 typedef struct
 {
   GWeakRef page;
+  /* A confirmed cleanup: the Settings dialog that shows its result, and the
+   * cancellable that only that dialog's destruction cancels. */
+  GWeakRef dialog;
+  GCancellable *cleanup;
   GcalConferenceManager *manager;
   char *key;
   gboolean series;
@@ -401,6 +409,8 @@ static void
 meeting_request_free (MeetingRequest *request)
 {
   g_weak_ref_clear (&request->page);
+  g_weak_ref_clear (&request->dialog);
+  g_clear_object (&request->cleanup);
   g_clear_object (&request->manager);
   g_free (request->key);
   if (request->application)
@@ -412,11 +422,17 @@ meeting_request_new (GcalConferenceMeetingsPage *self, const GcalConferenceOwned
 {
   MeetingRequest *request = g_new0 (MeetingRequest, 1);
   g_weak_ref_init (&request->page, self);
+  g_weak_ref_init (&request->dialog, NULL);
   request->manager = g_object_ref (self->manager);
   request->key = owned_key (owned);
   request->series = is_series (owned);
   set_busy (self, TRUE);
   return request;
+}
+static void
+on_cleanup_dialog_destroyed (GCancellable *cleanup)
+{
+  g_cancellable_cancel (cleanup);
 }
 static void
 on_cleanup_finished (GObject *source, GAsyncResult *result, gpointer data)
@@ -425,17 +441,22 @@ on_cleanup_finished (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr (GError) error = NULL;
   g_autoptr (GcalConferenceOperation) op = gcal_conference_manager_cleanup_owned_finish (request->manager, result, &error);
   g_autoptr (GcalConferenceMeetingsPage) self = g_weak_ref_get (&request->page);
+  g_autoptr (GtkWidget) dialog = g_weak_ref_get (&request->dialog);
+  GtkWidget *target = self && gtk_widget_get_ancestor (GTK_WIDGET (self), ADW_TYPE_PREFERENCES_DIALOG) ? GTK_WIDGET (self)
+                    : dialog ? dialog : GTK_WIDGET (self);
   if (self)
+    set_busy (self, FALSE);
+  if (target && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     {
-      set_busy (self, FALSE);
       if (op && op->state == GCAL_CONFERENCE_OPERATION_DONE)
-        gcal_conference_ui_notify (GTK_WIDGET (self), request->series ? _ ("Entire Zoom series deleted. Calendar events and notes were not changed.")
-                                                                       : _ ("Zoom meeting deleted. Calendar events and notes were not changed."));
+        gcal_conference_ui_notify (target, request->series ? _ ("Entire Zoom series deleted. Calendar events and notes were not changed.")
+                                                           : _ ("Zoom meeting deleted. Calendar events and notes were not changed."));
       else
-        gcal_conference_ui_alert (GTK_WIDGET (self), _ ("Zoom Cleanup Needs Attention"),
+        gcal_conference_ui_alert (target, _ ("Zoom Cleanup Needs Attention"),
                                   _ ("The meeting could not be confirmed deleted. Its recorded ownership is retained. Review Needs Attention and reconnect the original host if needed."));
-      schedule_refresh (self);
     }
+  if (self)
+    schedule_refresh (self);
   meeting_request_free (request);
 }
 static void
@@ -460,10 +481,20 @@ on_cleanup_confirmed (GObject *source, GAsyncResult *result, gpointer data)
       meeting_request_free (request);
       return;
     }
+  /* Once confirmed, cleanup outlives back-navigation: only closing Settings cancels it. */
+  GtkWidget *dialog = gtk_widget_get_ancestor (GTK_WIDGET (self), ADW_TYPE_PREFERENCES_DIALOG);
+  if (dialog)
+    {
+      request->cleanup = g_cancellable_new ();
+      g_weak_ref_set (&request->dialog, dialog);
+      g_signal_connect_object (dialog, "destroy", G_CALLBACK (on_cleanup_dialog_destroyed), request->cleanup, G_CONNECT_SWAPPED);
+    }
   request->application = g_application_get_default ();
   if (request->application)
     gcal_application_operation_hold (request->application);
-  gcal_conference_manager_cleanup_owned_async (request->manager, owned, self->cancellable, on_cleanup_finished, request);
+  gcal_conference_manager_cleanup_owned_async (request->manager, owned,
+                                               request->cleanup ? request->cleanup : self->cancellable,
+                                               on_cleanup_finished, request);
 }
 static void
 on_delete (AdwButtonRow *button, GcalConferenceMeetingsPage *self)

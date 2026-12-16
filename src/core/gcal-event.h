@@ -149,6 +149,8 @@ GListModel *         gcal_event_get_attendees                    (GcalEvent     
 
 GcalEventOrganizer * gcal_event_get_organizer                    (GcalEvent          *self);
 
+void                 gcal_event_clear_organizer                  (GcalEvent          *self);
+
 gboolean             gcal_event_set_invitees                     (GcalEvent          *self,
                                                                   const char * const *emails,
                                                                   const char          *organizer_email,

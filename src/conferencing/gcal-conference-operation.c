@@ -443,6 +443,29 @@ split_snapshot_matches (const char *snapshot, const char *expected, const char *
 }
 
 gboolean
+gcal_conference_split_action_parse (GVariant *action, GcalConferenceSplitAction *out, GError **error)
+{
+  *out = (GcalConferenceSplitAction) { 0 };
+  if (!action || !g_variant_is_of_type (action, G_VARIANT_TYPE_VARDICT) || g_variant_n_children (action) != 8 ||
+      !g_variant_lookup (action, "branch", "&s", &out->branch) ||
+      !g_variant_lookup (action, "kind", "u", &out->kind) ||
+      !g_variant_lookup (action, "mod", "u", &out->mod) ||
+      !g_variant_lookup (action, "uid", "&s", &out->uid) ||
+      !g_variant_lookup (action, "rid", "&s", &out->rid) ||
+      !g_variant_lookup (action, "before_ics", "&s", &out->before_ics) ||
+      !g_variant_lookup (action, "desired_ics", "&s", &out->desired_ics) ||
+      !g_variant_lookup (action, "calendar_bound", "b", &out->calendar_bound) ||
+      out->kind > GCAL_CALENDAR_WRITE_REMOVE)
+    {
+      /* A lookup that succeeded before the failing one filled some fields.
+       * Zero them again so a caller can never see half-parsed data. */
+      *out = (GcalConferenceSplitAction) { 0 };
+      return split_invalid (error);
+    }
+  return TRUE;
+}
+
+gboolean
 gcal_conference_operation_validate_split (GcalConferenceOperation *op, GError **error)
 {
   if (!op->split_series)
@@ -495,14 +518,12 @@ gcal_conference_operation_validate_split (GcalConferenceOperation *op, GError **
   for (guint i = 0; i < length; i++)
     {
       g_autoptr (GVariant) action = g_variant_get_child_value (op->split_actions, i);
-      const char *branch, *uid, *rid, *old, *desired;
-      guint kind, mod; gboolean bound;
-      if (g_variant_n_children (action) != 8 || !g_variant_lookup (action, "branch", "&s", &branch) ||
-          !g_variant_lookup (action, "kind", "u", &kind) || !g_variant_lookup (action, "mod", "u", &mod) ||
-          !g_variant_lookup (action, "uid", "&s", &uid) || !g_variant_lookup (action, "rid", "&s", &rid) ||
-          !g_variant_lookup (action, "before_ics", "&s", &old) || !g_variant_lookup (action, "desired_ics", "&s", &desired) ||
-          !g_variant_lookup (action, "calendar_bound", "b", &bound) || kind > GCAL_CALENDAR_WRITE_REMOVE ||
-          (*rid ? (mod != GCAL_RECURRENCE_MOD_THIS_ONLY &&
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, error)) return FALSE;
+      const char *branch = parsed.branch, *uid = parsed.uid, *rid = parsed.rid,
+                 *old = parsed.before_ics, *desired = parsed.desired_ics;
+      guint kind = parsed.kind, mod = parsed.mod; gboolean bound = parsed.calendar_bound;
+      if ((*rid ? (mod != GCAL_RECURRENCE_MOD_THIS_ONLY &&
                    !(kind == GCAL_CALENDAR_WRITE_REMOVE && mod == GCAL_RECURRENCE_MOD_ONLY_THIS_STORED))
                 : mod != GCAL_RECURRENCE_MOD_ALL)) return split_invalid (error);
       /* Only a confirmed calendar-bound receipt can replace the first EDS

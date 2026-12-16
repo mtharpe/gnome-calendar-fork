@@ -84,7 +84,7 @@ search_model_hits_cb (GObject      *source,
       GCAL_RETURN ();
     }
 
-  g_task_return_pointer (task, g_object_ref (search_model), NULL);
+  g_task_return_pointer (task, g_object_ref (search_model), g_object_unref);
 
   GCAL_EXIT;
 }
@@ -171,19 +171,18 @@ gcal_search_engine_search (GcalSearchEngine    *self,
   now = g_date_time_new_now (timezone);
   range_start = g_date_time_add_months (now, -GCAL_N_WEEKDAYS - 1);
   range_end = g_date_time_add_months (now, GCAL_N_WEEKDAYS - 1);
-  /* Replace the previous model instead of accumulating a subscriber per
-   * keystroke; each stale model would re-filter the whole event set. */
-  if (self->subscriber)
-    {
-      gcal_timeline_remove_subscriber (self->timeline, self->subscriber);
-      g_clear_object (&self->subscriber);
-    }
+  /* Add the new subscriber before removing the previous one so the timeline
+   * keeps a continuous range instead of tearing down and recreating views. */
+  g_autoptr (GcalTimelineSubscriber) old_subscriber = g_steal_pointer (&self->subscriber);
 
   model = gcal_search_model_new (cancellable, range_start, range_end);
 
   gcal_timeline_set_filter (self->timeline, search_query);
   gcal_timeline_add_subscriber (self->timeline, GCAL_TIMELINE_SUBSCRIBER (model));
   self->subscriber = GCAL_TIMELINE_SUBSCRIBER (g_object_ref (model));
+
+  if (old_subscriber)
+    gcal_timeline_remove_subscriber (self->timeline, old_subscriber);
 
   task = g_task_new (self, cancellable, callback, user_data);
   g_task_set_source_tag (task, gcal_search_engine_search);

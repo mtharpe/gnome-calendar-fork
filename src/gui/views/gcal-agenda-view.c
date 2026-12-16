@@ -208,7 +208,7 @@ agenda_header_bind_cb (GcalAgendaView           *self,
 
       label = GTK_LABEL (gtk_list_header_get_child (header));
 
-      gtk_label_set_label (label, g_strdup (header_label));
+      gtk_label_set_label (label, header_label);
     }
 }
 

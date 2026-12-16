@@ -78,9 +78,12 @@ on_response (GObject *source, GAsyncResult *result, gpointer data)
   gsize size;
   const char *bytes = g_bytes_get_data (body, &size);
   g_autoptr (JsonParser) parser = json_parser_new ();
-  if (!json_parser_load_from_data (parser, bytes, size, NULL) || !JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+  if (!json_parser_load_from_data (parser, bytes, size, NULL))
     goto invalid;
-  JsonObject *object = json_node_get_object (json_parser_get_root (parser));
+  JsonNode *root = json_parser_get_root (parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT (root))
+    goto invalid;
+  JsonObject *object = json_node_get_object (root);
   const char *name = json_string (object, "name");
   const char *uri = json_string (object, "meetingUri");
   if (!valid_space_name (name) || (call->resource && g_strcmp0 (name, call->resource->remote_id)) ||

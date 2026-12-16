@@ -1,0 +1,112 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GcalInboxButton: Adw.Bin {
+  MenuButton menu_button {
+    popover: popover;
+    tooltip-text: _("Invitations");
+
+    child: Box {
+      spacing: 6;
+      halign: center;
+      valign: center;
+
+      Image {
+        icon-name: "invitation-inbox-symbolic";
+      }
+
+      Label badge_label {
+        visible: false;
+        valign: center;
+
+        styles [
+          "inbox-badge",
+          "numeric",
+          "caption-heading",
+        ]
+      }
+    };
+  }
+}
+
+Popover popover {
+  position: bottom;
+  width-request: 360;
+  notify::visible => $on_popover_visible_changed_cb(template) not-swapped;
+
+  styles [
+    "inbox-popover",
+  ]
+
+  child: Box {
+    orientation: vertical;
+
+    Box {
+      spacing: 12;
+      margin-top: 10;
+      margin-bottom: 10;
+      margin-start: 16;
+      margin-end: 10;
+
+      Label title_label {
+        label: _("Invitations");
+        hexpand: true;
+        xalign: 0.0;
+
+        styles [
+          "heading",
+        ]
+      }
+
+      Button refresh_button {
+        icon-name: "view-refresh-symbolic";
+        tooltip-text: _("Refresh Invitations");
+        clicked => $on_refresh_button_clicked_cb(template) not-swapped;
+
+        styles [
+          "flat",
+          "circular",
+        ]
+      }
+    }
+
+    Separator {}
+
+    Stack stack {
+      vhomogeneous: false;
+      hhomogeneous: false;
+
+      StackPage {
+        name: "empty";
+
+        child: Adw.StatusPage {
+          icon-name: "invitation-inbox-symbolic";
+          title: _("No Pending Invitations");
+          description: _("Unanswered meeting invitations will appear here.");
+
+          styles [
+            "compact",
+          ]
+        };
+      }
+
+      StackPage {
+        name: "list";
+
+        child: ScrolledWindow {
+          hscrollbar-policy: never;
+          propagate-natural-height: true;
+          max-content-height: 440;
+
+          child: ListBox invitations_listbox {
+            selection-mode: none;
+
+            styles [
+              "inbox-list",
+            ]
+          };
+        };
+      }
+    }
+  };
+}

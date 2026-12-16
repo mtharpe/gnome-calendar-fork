@@ -27,8 +27,9 @@ export G_MESSAGES_DEBUG=GcalConferenceWebFlow GSETTINGS_BACKEND=memory
 inspection_profile=zoom
 inspection_report=zoom-schema.json
 if [ "${CALENDAR_INSPECTION_LIFECYCLE:-0}" = 1 ]; then
-    exec sh "$root/tools/container-env.sh" sh "$root/tools/run-test-bus.sh" \
+    sh "$root/tools/container-env.sh" sh "$root/tools/run-test-bus.sh" \
         "$root/build/tools/verify-zoom-lifecycle" --run "$inspection_state/zoom" "$inspection_state/zoom-lifecycle.json"
+    exit 0
 fi
 if [ "${CALENDAR_INSPECTION_SETTINGS:-0}" = 1 ]; then
     inspection_report=zoom-settings-schema.json

@@ -31,6 +31,7 @@ typedef struct
   ESource            *source;
   ESource            *parent_source;
   ECalClient         *client;
+  gchar              *email_address;
 
   gboolean            read_only;
   gboolean            visible;
@@ -134,6 +135,10 @@ update_idle_cb (gpointer data)
 {
   GcalCalendarPrivate *priv;
   GcalCalendar *self;
+  gboolean name_changed;
+  gboolean color_changed;
+  gboolean readonly_changed;
+  gboolean visibility_changed;
 
   GCAL_ENTRY;
 
@@ -142,28 +147,34 @@ update_idle_cb (gpointer data)
   self = GCAL_CALENDAR (data);
   priv = gcal_calendar_get_instance_private (self);
 
-  G_MUTEX_AUTO_LOCK (&priv->shared.mutex, locker);
+  g_mutex_lock (&priv->shared.mutex);
 
-  if (priv->shared.name_changed)
-    {
-      g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_NAME]);
-      priv->shared.name_changed = FALSE;
-    }
+  name_changed = priv->shared.name_changed;
+  color_changed = priv->shared.color_changed;
+  readonly_changed = priv->shared.readonly_changed;
+  visibility_changed = priv->shared.visibility_changed;
 
-  if (priv->shared.color_changed)
+  priv->shared.name_changed = FALSE;
+  priv->shared.color_changed = FALSE;
+  priv->shared.readonly_changed = FALSE;
+  priv->shared.visibility_changed = FALSE;
+  priv->shared.update_idle_id = 0;
+
+  g_mutex_unlock (&priv->shared.mutex);
+
+  if (name_changed)
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_NAME]);
+
+  if (color_changed)
     {
       update_color (self);
       g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_COLOR]);
-      priv->shared.color_changed = FALSE;
     }
 
-  if (priv->shared.readonly_changed)
-    {
-      g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_READ_ONLY]);
-      priv->shared.readonly_changed = FALSE;
-    }
+  if (readonly_changed)
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_READ_ONLY]);
 
-  if (priv->shared.visibility_changed)
+  if (visibility_changed)
     {
       ESourceSelectable *selectable_extension;
       gboolean visible;
@@ -176,11 +187,7 @@ update_idle_cb (gpointer data)
           priv->visible = visible;
           g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_VISIBLE]);
         }
-
-      priv->shared.visibility_changed = FALSE;
     }
-
-  priv->shared.update_idle_id = 0;
 
   GCAL_RETURN (G_SOURCE_REMOVE);
 }
@@ -313,6 +320,23 @@ gcal_calendar_initable_init (GInitable     *initable,
   g_assert (E_IS_CAL_CLIENT (client));
   priv->client = (ECalClient*) g_steal_pointer (&client);
 
+  /* Cache the backend's calendar user email off the main thread so identity
+   * matching never has to block on a synchronous D-Bus round trip. */
+  {
+    g_autofree gchar *backend_email = NULL;
+
+    if (e_client_get_backend_property_sync (E_CLIENT (priv->client),
+                                            E_CAL_BACKEND_PROPERTY_CAL_EMAIL_ADDRESS,
+                                            &backend_email,
+                                            cancellable,
+                                            NULL) &&
+        backend_email && strchr (backend_email, '@'))
+      {
+        g_strstrip (backend_email);
+        priv->email_address = g_ascii_strdown (backend_email, -1);
+      }
+  }
+
   GCAL_RETURN (TRUE);
 }
 
@@ -346,6 +370,7 @@ gcal_calendar_finalize (GObject *object)
   g_mutex_unlock (&priv->shared.mutex);
 
   g_clear_object (&priv->client);
+  g_clear_pointer (&priv->email_address, g_free);
   g_clear_object (&priv->source);
   g_clear_object (&priv->parent_source);
 
@@ -452,6 +477,22 @@ gcal_calendar_set_property (GObject      *object,
     }
 }
 
+static gboolean
+gcal_calendar_real_is_read_only (GcalCalendar *self)
+{
+  GcalCalendarPrivate *priv = gcal_calendar_get_instance_private (self);
+
+  if (priv->client)
+    return e_client_is_readonly (E_CLIENT (priv->client));
+
+  /* A clientless calendar without a source can never be written; fail closed
+   * instead of feeding NULL to e_source_get_writable(). */
+  if (!priv->source)
+    return TRUE;
+
+  return !e_source_get_writable (priv->source);
+}
+
 static void
 gcal_calendar_class_init (GcalCalendarClass *klass)
 {
@@ -460,6 +501,8 @@ gcal_calendar_class_init (GcalCalendarClass *klass)
   object_class->finalize = gcal_calendar_finalize;
   object_class->get_property = gcal_calendar_get_property;
   object_class->set_property = gcal_calendar_set_property;
+
+  klass->is_read_only = gcal_calendar_real_is_read_only;
 
   properties[PROP_CLIENT] = g_param_spec_object ("client",
                                                  "Calendar client",
@@ -716,35 +759,39 @@ gchar *
 gcal_calendar_dup_collection_backend (GcalCalendar *self,
                                       GListModel   *nullable_sources)
 {
+  g_autoptr (ESource) current = NULL;
   ESource *source;
 
   g_return_val_if_fail (GCAL_IS_CALENDAR (self), NULL);
 
   source = gcal_calendar_get_source (self);
-  for (guint depth = 0; source && depth < 16; depth++)
+  if (source)
+    current = g_object_ref (source);
+
+  for (guint depth = 0; current && depth < 16; depth++)
     {
       const gchar *parent;
-      ESource *next = NULL;
+      g_autoptr (ESource) next = NULL;
 
-      if (e_source_has_extension (source, E_SOURCE_EXTENSION_COLLECTION))
-        return g_strdup (e_source_backend_get_backend_name (e_source_get_extension (source, E_SOURCE_EXTENSION_COLLECTION)));
+      if (e_source_has_extension (current, E_SOURCE_EXTENSION_COLLECTION))
+        return g_strdup (e_source_backend_get_backend_name (e_source_get_extension (current, E_SOURCE_EXTENSION_COLLECTION)));
 
-      parent = e_source_get_parent (source);
+      parent = e_source_get_parent (current);
       if (!nullable_sources)
         {
           ESource *parent_source = gcal_calendar_get_parent_source (self);
 
           if (depth == 0 && parent_source && parent && !g_strcmp0 (e_source_get_uid (parent_source), parent))
-            next = parent_source;
+            next = g_object_ref (parent_source);
         }
       for (guint i = 0; nullable_sources && parent && *parent && !next && i < g_list_model_get_n_items (nullable_sources); i++)
         {
           g_autoptr (ESource) candidate = g_list_model_get_item (nullable_sources, i);
 
           if (!g_strcmp0 (e_source_get_uid (candidate), parent))
-            next = candidate;
+            next = g_steal_pointer (&candidate);
         }
-      source = next;
+      g_set_object (&current, next);
     }
 
   return NULL;
@@ -761,11 +808,9 @@ gcal_calendar_dup_collection_backend (GcalCalendar *self,
 gboolean
 gcal_calendar_is_read_only (GcalCalendar *self)
 {
-  GcalCalendarPrivate *priv = gcal_calendar_get_instance_private (self);
-
   g_return_val_if_fail (GCAL_IS_CALENDAR (self), FALSE);
 
-  return e_client_is_readonly (E_CLIENT (priv->client));
+  return GCAL_CALENDAR_GET_CLASS (self)->is_read_only (self);
 }
 
 /**
@@ -802,6 +847,25 @@ gcal_calendar_get_client (GcalCalendar *self)
   g_return_val_if_fail (GCAL_IS_CALENDAR (self), NULL);
 
   return priv->client;
+}
+
+/**
+ * gcal_calendar_get_email_address:
+ * @self: a #GcalCalendar
+ *
+ * Retrieves the cached backend email address reported by the calendar client
+ * during initialization, or %NULL if unavailable.
+ *
+ * Returns: (transfer none) (nullable): the calendar's backend email address
+ */
+const gchar*
+gcal_calendar_get_email_address (GcalCalendar *self)
+{
+  GcalCalendarPrivate *priv = gcal_calendar_get_instance_private (self);
+
+  g_return_val_if_fail (GCAL_IS_CALENDAR (self), NULL);
+
+  return priv->email_address;
 }
 
 /**

@@ -9,6 +9,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 mode=${1:---probe}
 case "$mode" in --probe|--login) ;; *) exit 2 ;; esac
 if [ "${2:-}" != --private-session ]; then
+    mkdir -p "$root/.superpowers/tools"
     session=$(mktemp -d "$root/.superpowers/tools/workstation-session.XXXXXX")
     export HOME="$session/home" XDG_CONFIG_HOME="$session/config" XDG_DATA_HOME="$session/data"
     export XDG_CACHE_HOME="$session/cache" XDG_STATE_HOME="$session/state" XDG_RUNTIME_DIR="$(mktemp -d /tmp/calendar-workstation.XXXXXX)"
@@ -23,7 +24,8 @@ fi
 # It contains local bus addresses and directory paths, never OAuth credentials.
 for name in HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS; do
     value=$(printenv "$name")
-    printf "export %s='%s'\n" "$name" "$value"
+    escaped=$(printf '%s' "$value" | sed "s/'/'\\\\''/g")
+    printf "export %s='%s'\n" "$name" "$escaped"
 done > "$XDG_RUNTIME_DIR/session.env"
 # Use a fixed executable, private browser profile, and Chromium's normal sandbox.
 cat > "$XDG_RUNTIME_DIR/browser" <<'BROWSER'
@@ -58,7 +60,8 @@ CACHE
 printf '\n' | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1
 /usr/libexec/goa-daemon >/dev/null 2>&1 &
 goa_pid=$!
-trap 'kill "$goa_pid" 2>/dev/null || true' EXIT HUP INT TERM
+trap 'kill "$goa_pid" 2>/dev/null || true' EXIT
+trap 'exit 130' HUP INT TERM
 # Build against the same private GTK/GLib prefix as Calendar.
 cc -Wall -Wextra -Wno-unused-parameter -Werror -o "$root/.superpowers/tools/connect-workstation-accounts" \
     "$root/tools/connect-workstation-accounts.c" $(pkg-config --cflags --libs goa-backend-1.0 libadwaita-1)

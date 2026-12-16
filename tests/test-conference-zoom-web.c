@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "gcal-conference-zoom-web.h"
+#include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 
@@ -32,6 +33,7 @@ typedef struct
   GcalConferenceProvider *provider;
   GcalConferenceWebSessions *sessions;
   char *origin;
+  char *profile_dir;
   const char *organization;
   gboolean admin;
   gboolean signed_out;
@@ -60,6 +62,39 @@ static void
 completed (GObject *source, GAsyncResult *result, gpointer data)
 {
   *(GAsyncResult **) data = g_object_ref (result);
+}
+static GAsyncResult *
+await_result (GAsyncResult **pending)
+{
+  gint64 deadline = g_get_monotonic_time () + 30 * G_TIME_SPAN_SECOND;
+  while (!*pending && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_nonnull (*pending);
+  return g_steal_pointer (pending);
+}
+static void
+remove_dir_recursive (const char *path)
+{
+  if (!path)
+    return;
+  GDir *dir = g_dir_open (path, 0, NULL);
+  if (dir)
+    {
+      const char *name;
+      while ((name = g_dir_read_name (dir)))
+        {
+          g_autofree char *child = g_build_filename (path, name, NULL);
+          if (g_file_test (child, G_FILE_TEST_IS_DIR) && !g_file_test (child, G_FILE_TEST_IS_SYMLINK))
+            remove_dir_recursive (child);
+          else
+            g_unlink (child);
+        }
+      g_dir_close (dir);
+    }
+  g_rmdir (path);
 }
 static void
 serve (SoupServer *server, SoupServerMessage *message, const char *path, GHashTable *query, gpointer data)
@@ -254,9 +289,10 @@ serve (SoupServer *server, SoupServerMessage *message, const char *path, GHashTa
 static void
 setup (Fixture *f, gconstpointer data)
 {
-  g_autofree char *path = g_build_filename (g_get_user_data_dir (), "zoom-web-XXXXXX", NULL);
-  g_assert_nonnull (g_mkdtemp (path));
-  g_autoptr (GFile) root = g_file_new_for_path (path);
+  f->profile_dir = g_dir_make_tmp ("zoom-web-XXXXXX", NULL);
+  g_assert_nonnull (f->profile_dir);
+  g_autofree char *root_path = g_build_filename (f->profile_dir, "web", NULL);
+  g_autoptr (GFile) root = g_file_new_for_path (root_path);
   f->sessions = gcal_conference_web_sessions_new (root, NULL);
   f->server = soup_server_new (NULL, NULL);
   soup_server_add_handler (f->server, NULL, serve, f, NULL);
@@ -282,15 +318,15 @@ teardown (Fixture *f, gconstpointer data)
   soup_server_disconnect (f->server);
   g_clear_object (&f->server);
   g_free (f->origin);
+  remove_dir_recursive (f->profile_dir);
+  g_clear_pointer (&f->profile_dir, g_free);
 }
 static GcalConferenceConnection *
 connect_account (Fixture *f, GcalConferenceConnection *existing, GError **error)
 {
   GAsyncResult *pending = NULL;
   gcal_conference_provider_connect_async (f->provider, UUID, existing, NULL, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending);
   return gcal_conference_provider_connect_finish (f->provider, result, error);
 }
 static void
@@ -301,9 +337,7 @@ assert_cookies_cleared (Fixture *f)
   WebKitCookieManager *manager = webkit_network_session_get_cookie_manager (session);
   GAsyncResult *pending = NULL;
   webkit_cookie_manager_get_cookies (manager, f->origin, NULL, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending);
   g_autoptr (GError) error = NULL;
   GList *cookies = webkit_cookie_manager_get_cookies_finish (manager, result, &error);
   g_assert_no_error (error);
@@ -334,9 +368,7 @@ lifecycle_room (Fixture *f, gconstpointer data)
     resource->capabilities |= GCAL_CONFERENCE_CAPABILITY_SERIES_LINK;
   GAsyncResult *pending = NULL;
   gcal_conference_provider_inspect_async (f->provider, connection, resource, NULL, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) inspected_result = pending;
+  g_autoptr (GAsyncResult) inspected_result = await_result (&pending);
   g_autoptr (GcalConferenceResource) inspected = gcal_conference_provider_inspect_finish (f->provider, inspected_result, &error);
   if (variant == 1 || variant == 5 || variant == 6 || variant == 8)
     {
@@ -360,9 +392,7 @@ lifecycle_room (Fixture *f, gconstpointer data)
       g_autoptr (GcalConferenceRequest) request = gcal_conference_request_new (UUID, "Updated fixture meeting", start, end, "America/New_York", f->recurring);
       pending = NULL;
       gcal_conference_provider_update_async (f->provider, connection, request, resource, NULL, completed, &pending);
-      while (!pending)
-        g_main_context_iteration (NULL, TRUE);
-      g_autoptr (GAsyncResult) update_result = pending;
+      g_autoptr (GAsyncResult) update_result = await_result (&pending);
       updated = gcal_conference_provider_update_finish (f->provider, update_result, &error);
       if (variant == 3)
         {
@@ -376,9 +406,7 @@ lifecycle_room (Fixture *f, gconstpointer data)
     }
   pending = NULL;
   gcal_conference_provider_delete_async (f->provider, connection, updated ? updated : resource, NULL, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) deleted_result = pending;
+  g_autoptr (GAsyncResult) deleted_result = await_result (&pending);
   gboolean deleted = gcal_conference_provider_delete_finish (f->provider, deleted_result, &error);
   if (variant == 0 || variant == 7)
     {
@@ -436,10 +464,8 @@ create_room (Fixture *f, gconstpointer data)
     }
   GAsyncResult *pending = NULL;
   gcal_conference_provider_create_async (f->provider, connection, request, f->cancel, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  f->retained = pending;
-  g_autoptr (GcalConferenceResource) resource = gcal_conference_provider_create_finish (f->provider, pending, &error);
+  f->retained = await_result (&pending);
+  g_autoptr (GcalConferenceResource) resource = gcal_conference_provider_create_finish (f->provider, f->retained, &error);
   if (variant == 0 || variant == 10 || variant == 13 || variant == 18 || f->fold_case)
     {
       g_assert_no_error (error);
@@ -450,9 +476,7 @@ create_room (Fixture *f, gconstpointer data)
       g_assert_cmpint ((resource->capabilities & GCAL_CONFERENCE_CAPABILITY_SERIES_LINK) != 0, ==, f->recurring);
       pending = NULL;
       gcal_conference_provider_disconnect_async (f->provider, connection, NULL, completed, &pending);
-      while (!pending)
-        g_main_context_iteration (NULL, TRUE);
-      g_autoptr (GAsyncResult) disconnected = pending;
+      g_autoptr (GAsyncResult) disconnected = await_result (&pending);
       g_assert_true (gcal_conference_provider_disconnect_finish (f->provider, disconnected, &error));
       g_assert_no_error (error);
     }
@@ -475,7 +499,7 @@ create_room (Fixture *f, gconstpointer data)
                                       : variant == 17 ? GCAL_CONFERENCE_REFUSAL_ZOOM_SCHEDULER_MODULE_CLASSIC
                                       : variant == 19 ? GCAL_CONFERENCE_REFUSAL_ZOOM_SCHEDULER_CLIENT
                                                       : GCAL_CONFERENCE_REFUSAL_NONE;
-      g_assert_cmpint (gcal_conference_result_get_refusal (pending, error), ==, refusal);
+      g_assert_cmpint (gcal_conference_result_get_refusal (f->retained, error), ==, refusal);
     }
 }
 static void
@@ -516,12 +540,33 @@ disconnect_account (Fixture *f, gconstpointer data)
   g_assert_no_error (error);
   GAsyncResult *pending = NULL;
   gcal_conference_provider_disconnect_async (f->provider, connection, NULL, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending);
   g_assert_true (gcal_conference_provider_disconnect_finish (f->provider, result, &error));
   g_assert_no_error (error);
   assert_cookies_cleared (f);
+}
+static void
+unverified_hosting_and_cancelled_disconnect (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceConnection) connection = connect_account (f, NULL, &error);
+  g_assert_no_error (error);
+  g_autoptr (GDateTime) start = g_date_time_new_utc (2030, 12, 5, 18, 5, 0);
+  g_autoptr (GDateTime) end = g_date_time_add_minutes (start, 45);
+  g_autoptr (GcalConferenceRequest) request = gcal_conference_request_new (UUID, "Fixture meeting", start, end, "America/New_York", FALSE);
+  GAsyncResult *pending = NULL;
+  gcal_conference_provider_create_async (f->provider, connection, request, NULL, completed, &pending);
+  g_autoptr (GAsyncResult) result = await_result (&pending);
+  g_assert_null (gcal_conference_provider_create_finish (f->provider, result, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNSUPPORTED);
+  g_clear_error (&error);
+  g_clear_object (&result);
+  g_autoptr (GCancellable) cancel = g_cancellable_new ();
+  g_cancellable_cancel (cancel);
+  gcal_conference_provider_disconnect_async (f->provider, connection, cancel, completed, &pending);
+  result = await_result (&pending);
+  g_assert_false (gcal_conference_provider_disconnect_finish (f->provider, result, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
 }
 static gboolean
 cancel_sign_in (gpointer data)
@@ -546,9 +591,7 @@ count_cookies (Fixture *f, const char *uuid)
   WebKitCookieManager *manager = webkit_network_session_get_cookie_manager (session);
   GAsyncResult *pending = NULL;
   webkit_cookie_manager_get_cookies (manager, f->origin, NULL, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending);
   g_autoptr (GError) error = NULL;
   GList *cookies = webkit_cookie_manager_get_cookies_finish (manager, result, &error);
   g_assert_no_error (error);
@@ -573,9 +616,7 @@ wrong_account_clears_cookies (Fixture *f, gconstpointer data)
     SoupCookie *cookie = soup_cookie_new ("other", "keep", g_uri_get_host (uri), "/", 3600);
     GAsyncResult *pending = NULL;
     webkit_cookie_manager_add_cookie (webkit_network_session_get_cookie_manager (session), cookie, NULL, completed, &pending);
-    while (!pending)
-      g_main_context_iteration (NULL, TRUE);
-    g_autoptr (GAsyncResult) added = pending;
+    g_autoptr (GAsyncResult) added = await_result (&pending);
     g_assert_true (webkit_cookie_manager_add_cookie_finish (webkit_network_session_get_cookie_manager (session), added, NULL));
     soup_cookie_free (cookie);
     gcal_conference_web_sessions_release (f->sessions, other);
@@ -595,11 +636,9 @@ cancelled_new_sign_in (Fixture *f, gconstpointer data)
   GAsyncResult *pending = NULL;
   guint timer = g_timeout_add (25, cancel_sign_in, cancel);
   gcal_conference_provider_connect_async (f->provider, UUID, NULL, cancel, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
+  g_autoptr (GAsyncResult) result = await_result (&pending);
   if (g_main_context_find_source_by_id (NULL, timer))
     g_source_remove (timer);
-  g_autoptr (GAsyncResult) result = pending;
   g_autoptr (GError) error = NULL;
   g_assert_null (gcal_conference_provider_connect_finish (f->provider, result, &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
@@ -609,13 +648,15 @@ int
 main (int argc, char **argv)
 {
   gtk_test_init (&argc, &argv, NULL);
-  if (g_file_test ("/.flatpak-info", G_FILE_TEST_EXISTS) &&
-      g_strcmp0 (g_getenv ("CALENDAR_TEST_NO_FLATPAK_PORTAL"), "1") == 0)
+  /* Same condition as the web-flow test: the suite declared no Flatpak
+   * portal, so the sandboxed WebKit steps cannot run. */
+  if (g_strcmp0 (g_getenv ("CALENDAR_TEST_NO_FLATPAK_PORTAL"), "1") == 0)
     return 77;
   g_test_add ("/zoom-web/identity-reconnect-organization", Fixture, NULL, setup, identity, teardown);
   g_test_add ("/zoom-web/reconnect/wrong-account-clears-cookies", Fixture, NULL, setup, wrong_account_clears_cookies, teardown);
   g_test_add ("/zoom-web/admin-rejected", Fixture, NULL, setup, admin_view, teardown);
   g_test_add ("/zoom-web/disconnect", Fixture, NULL, setup, disconnect_account, teardown);
+  g_test_add ("/zoom-web/unverified-hosting-and-cancelled-disconnect", Fixture, NULL, setup, unverified_hosting_and_cancelled_disconnect, teardown);
   g_test_add ("/zoom-web/cancel-new-sign-in", Fixture, NULL, setup, cancelled_new_sign_in, teardown);
   g_test_add ("/zoom-web/create-once", Fixture, GINT_TO_POINTER (0), setup, create_room, teardown);
   g_test_add ("/zoom-web/create-recurring-series", Fixture, GINT_TO_POINTER (10), setup, create_room, teardown);

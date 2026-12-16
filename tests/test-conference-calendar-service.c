@@ -347,6 +347,9 @@ setup (Fixture *f, gconstpointer data)
   g_assert_nonnull (f->bus);
   g_autoptr (GVariant) reply = g_dbus_connection_call_sync (f->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", g_variant_new ("(su)", "org.gnome.OnlineAccounts", 0), G_VARIANT_TYPE ("(u)"), 0, -1, NULL, NULL);
   g_assert_nonnull (reply);
+  guint32 name_reply = 0;
+  g_variant_get (reply, "(u)", &name_reply);
+  g_assert_true (name_reply == 1 || name_reply == 4);
   const char *xml = "<node><interface name='org.freedesktop.DBus.ObjectManager'><method name='GetManagedObjects'><arg direction='out' type='a{oa{sa{sv}}}'/></method></interface><interface name='org.gnome.OnlineAccounts.OAuth2Based'><method name='GetAccessToken'><arg direction='out' type='s'/><arg direction='out' type='i'/></method></interface></node>";
   g_autoptr (GDBusNodeInfo) info = g_dbus_node_info_new_for_xml (xml, NULL);
   static const GDBusInterfaceVTable vtable = { .method_call = method };
@@ -668,10 +671,34 @@ convert_recurrence (Fixture *f, gconstpointer data)
   update_event (f, GUINT_TO_POINTER (6));
 }
 
+static void
+reject_invalid_remote_ids (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceConnection) connection = connect_account (f, "meet", "goa:123", &error);
+  g_assert_no_error (error);
+  g_autoptr (GcalConferenceCalendarService) service = gcal_conference_calendar_service_new ("meet", f->auth, TRUE);
+  g_autoptr (ESource) source = e_source_new_with_uid ("selected", NULL, NULL);
+  e_source_resource_set_identity (e_source_get_extension (source, E_SOURCE_EXTENSION_RESOURCE), "first@example.org");
+  const char *bad_ids[] = { ".", "..", "a/b", "a?b", "a#b", "a\nb" };
+  for (guint i = 0; i < G_N_ELEMENTS (bad_ids); i++)
+    {
+      g_autoptr (GcalConferenceResource) res = gcal_conference_resource_new ("meet", UUID, gcal_conference_connection_get_subject (connection), gcal_conference_connection_get_issuer (connection), bad_ids[i], "https://meet.google.com/abc-defg-hij", NULL);
+      GAsyncResult *pending = NULL;
+      gcal_conference_calendar_service_remove_async (service, connection, "goa:123", source, res, NULL, done, &pending);
+      g_autoptr (GAsyncResult) result = wait_result (&pending);
+      g_assert_false (gcal_conference_calendar_service_remove_finish (service, result, &error));
+      g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNSUPPORTED);
+      g_clear_error (&error);
+    }
+  g_assert_cmpuint (f->http->writes, ==, 0);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add ("/calendar-service/reject-invalid-remote-ids", Fixture, NULL, setup, reject_invalid_remote_ids, teardown);
   g_test_add ("/calendar-service/series-create", Fixture, GUINT_TO_POINTER (0), setup, series_operation, teardown);
   g_test_add ("/calendar-service/series-update", Fixture, GUINT_TO_POINTER (1), setup, series_operation, teardown);
   g_test_add ("/calendar-service/series-rule-update", Fixture, GUINT_TO_POINTER (2), setup, series_operation, teardown);

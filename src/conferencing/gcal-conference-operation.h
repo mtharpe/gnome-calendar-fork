@@ -137,6 +137,21 @@ struct _GcalConferenceOperation
    * cannot read as UNSPECIFIED, without making the journal unreadable. */
   GcalConferenceRefusal refusal;
 };
+/* One action of a split's journal plan (split_actions, aa{sv}). The strings
+ * are borrowed from @action and live as long as it does. */
+typedef struct
+{
+  const char *branch, *uid, *rid, *before_ics, *desired_ics;
+  guint kind, mod;
+  gboolean calendar_bound;
+} GcalConferenceSplitAction;
+/* Parses one split action. Returns FALSE with the journal's error when it is
+ * not a dictionary of exactly the eight keys, or a key has another type, or
+ * kind is out of range. @out is zeroed on every failure path, including one
+ * where an earlier lookup had already filled a field, so it is safe to read
+ * after FALSE. The rid/mod rule stays with
+ * gcal_conference_operation_validate_split. */
+gboolean gcal_conference_split_action_parse (GVariant *action, GcalConferenceSplitAction *out, GError **error);
 GcalConferenceOperation *gcal_conference_operation_new (void);
 const char *gcal_conference_operation_get_uuid (GcalConferenceOperation *);
 GcalConferenceOperationState gcal_conference_operation_get_state (GcalConferenceOperation *);

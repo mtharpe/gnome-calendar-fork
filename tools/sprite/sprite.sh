@@ -7,6 +7,7 @@
 #   sprite.sh release [--force]                give the lease back (--force: whoever holds it)
 #   sprite.sh status                           show the lease holder and the commit on the Sprite
 #   sprite.sh fetch <remote-path>              print a file from the Sprite (for example a log)
+#   sprite.sh checkpoint "<comment>"            take a Sprite checkpoint (before dependency upgrades, bulk refactors)
 set -euo pipefail
 # The Fly.io organisation that owns the Sprite has no default here, so the repository names
 # none: set SPRITE_ORG once in your shell profile (README.md, "Setup").
@@ -29,7 +30,21 @@ token() {
     cat "$token_file"
 }
 owner=${SPRITE_LOCK_OWNER:-$(id -un)@$(hostname -s) $(basename "$(git rev-parse --show-toplevel)")}
-remote_lease=/tmp/sprite-lease-$$.sh
+# Everything uploaded to the Sprite goes into one directory made there by `mktemp -d` (mode 0700,
+# unpredictable name) and removed on exit. Never stage under a fixed or guessable /tmp name:
+# the scripts run under sudo, so a pre-planted file or symlink there would run as root.
+stage=
+mkstage() {
+    [ -n "$stage" ] && return 0
+    stage=$(sp exec --no-stdin -- mktemp -d /tmp/sprite-stage.XXXXXXXXXX | tr -d '\r\n')
+    if [[ ! $stage =~ ^/tmp/sprite-stage\.[A-Za-z0-9]{10}$ ]]; then
+        echo "sprite.sh: could not create a staging directory on the Sprite" >&2
+        stage=
+        exit 1
+    fi
+}
+cleanup() { [ -n "$stage" ] && sp exec --no-stdin -- rm -rf -- "$stage" >/dev/null 2>&1; return 0; }
+trap cleanup EXIT
 # Settings lease.sh reads on the Sprite. SPRITE_LOCK_DIR and SPRITE_SRC_DIR are for testing the
 # lease in a scratch directory; run.sh always builds /srv/src/gnome-calendar.
 lease_env=(SPRITE_LOCK_STALE_HOURS="${SPRITE_LOCK_STALE_HOURS:-2}")
@@ -37,7 +52,8 @@ lease_env=(SPRITE_LOCK_STALE_HOURS="${SPRITE_LOCK_STALE_HOURS:-2}")
 [ -n "${SPRITE_SRC_DIR:-}" ] && lease_env+=(SPRITE_SRC_DIR="$SPRITE_SRC_DIR")
 # lease <args...>: run lease.sh on the Sprite as root.
 lease() {
-    sp exec --no-stdin --file "$here/lease.sh:$remote_lease" -- sudo env "${lease_env[@]}" bash "$remote_lease" "$@"
+    mkstage
+    sp exec --no-stdin --file "$here/lease.sh:$stage/lease.sh" -- sudo env "${lease_env[@]}" bash "$stage/lease.sh" "$@"
 }
 # acquire <wait> <sha>: take the lease, polling every SPRITE_LOCK_POLL seconds (default 60) with --wait.
 acquire() {
@@ -61,7 +77,7 @@ set -- "${args[@]+"${args[@]}"}"
 # Every command but the usage text talks to the Sprite: stop before the first call
 # (and before taking any lease) when the organisation is missing.
 case "$cmd" in
-setup|send|run|release|status|fetch)
+setup|send|run|release|status|fetch|checkpoint)
     if [ -z "$org" ]; then
         echo 'sprite.sh: SPRITE_ORG is not set; export it to the Fly.io organisation that owns the Sprite' >&2
         echo '(once, in your shell profile: see "Setup" in tools/sprite/README.md)' >&2
@@ -75,26 +91,34 @@ setup)
     held=0; lease check "$(token)" 2>/dev/null >&2 && held=1
     [ "$held" = 1 ] || acquire "$wait" setup
     rc=0
-    sp exec --no-stdin --file "$here/setup.sh:/tmp/setup.sh" --file "$here/bwrap-wrap.py:/tmp/bwrap-wrap.py" -- \
-        sudo bash -c 'mkdir -p /tmp/sprite-setup && cp /tmp/setup.sh /tmp/bwrap-wrap.py /tmp/sprite-setup/ && bash /tmp/sprite-setup/setup.sh' || rc=$?
+    mkstage
+    sp exec --no-stdin --file "$here/setup.sh:$stage/setup.sh" --file "$here/bwrap-wrap.py:$stage/bwrap-wrap.py" -- \
+        sudo bash "$stage/setup.sh" || rc=$?
     [ "$held" = 1 ] || lease release "$(token)"
     exit "$rc" ;;
 send)
     commit=$(git rev-parse --verify "${1:-HEAD}^{commit}")
     # Tracked files only: no .git, no caches, no untracked or ignored files, no credentials.
     sum=$(git archive "$commit" | sha256sum | cut -d' ' -f1)
+    held=0; lease check "$(token)" 2>/dev/null >&2 && held=1
     acquire "$wait" "$commit"
     echo "sending $commit (git archive sha256 $sum)"
     # The Sprite checks the sha256 and the commit id embedded by git archive before replacing the tree.
-    git archive "$commit" | sp exec --stdin --file "$here/lease.sh:$remote_lease" -- \
-        sudo env "${lease_env[@]}" bash "$remote_lease" extract "$(token)" "$commit" "$sum"
-    ;;
+    mkstage
+    rc=0
+    git archive "$commit" | sp exec --stdin --file "$here/lease.sh:$stage/lease.sh" -- \
+        sudo env "${lease_env[@]}" bash "$stage/lease.sh" extract "$(token)" "$commit" "$sum" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$held" = 0 ]; then
+        lease release "$(token)" >/dev/null 2>&1 || true
+    fi
+    exit "$rc" ;;
 run)
     profile=${1:-development}
     case "$profile" in development|public|private|release) ;; *) echo "profile: development, public or private (release)" >&2; exit 2 ;; esac
     rc=0
-    sp exec --no-stdin --file "$here/lease.sh:/tmp/sprite-lease-$$-run.sh" --file "$here/run.sh:/tmp/sprite-run-$$.sh" -- \
-        sudo env "${lease_env[@]}" SPRITE_LEASE="/tmp/sprite-lease-$$-run.sh" SPRITE_TOKEN="$(token)" bash "/tmp/sprite-run-$$.sh" "$profile" || rc=$?
+    mkstage
+    sp exec --no-stdin --file "$here/lease.sh:$stage/lease.sh" --file "$here/run.sh:$stage/run.sh" -- \
+        sudo env "${lease_env[@]}" SPRITE_LEASE="$stage/lease.sh" SPRITE_TOKEN="$(token)" bash "$stage/run.sh" "$profile" || rc=$?
     # Release whatever the exit code (build.sh may itself return 75); after a refused run
     # the lease is someone else's and release just declines.
     [ "$keep" = 0 ] && { lease release "$(token)" >/dev/null 2>&1 || true; }
@@ -107,5 +131,10 @@ status)
 fetch)
     [ -n "${1:-}" ] || { echo 'usage: sprite.sh fetch <remote-path>' >&2; exit 2; }
     sp exec --no-stdin -- sudo cat "$1" ;;
-*)  sed -n '2,10p' "$0" >&2; exit 2 ;;
+checkpoint)
+    # Take one before dependency upgrades or bulk refactors. Restoring one is the owner's call:
+    # never run `sprite checkpoint restore` without the owner's confirmation.
+    [ -n "${1:-}" ] || { echo 'usage: sprite.sh checkpoint "<comment>"' >&2; exit 2; }
+    sp checkpoint create --comment "$1" ;;
+*)  sed -n '2,11p' "$0" >&2; exit 2 ;;
 esac

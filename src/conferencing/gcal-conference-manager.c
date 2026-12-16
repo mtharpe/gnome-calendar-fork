@@ -55,6 +55,7 @@ typedef struct
   GPtrArray *waiters;
   char *key;
   char *intent;
+  gulong cancel_id;
   gboolean cleanup_current;
   gboolean completed;
   gboolean retry_write_only;
@@ -147,13 +148,10 @@ on_run_cancelled (GCancellable *cancel, gpointer data)
 static void
 watch_cancellation (GTask *task)
 {
+  SaveRun *run = g_task_get_task_data (task);
   GCancellable *cancel = g_task_get_cancellable (task);
-  if (cancel)
-    {
-      g_signal_connect_object (cancel, "cancelled", G_CALLBACK (on_run_cancelled), task, 0);
-      if (g_cancellable_is_cancelled (cancel))
-        on_run_cancelled (cancel, task);
-    }
+  if (cancel && !run->cancel_id)
+    run->cancel_id = g_cancellable_connect (cancel, G_CALLBACK (on_run_cancelled), g_object_ref (task), g_object_unref);
 }
 
 static void
@@ -180,6 +178,11 @@ finish_run (GTask *task, GError *error)
       return;
     }
   run->completed = TRUE;
+  if (run->cancel_id)
+    {
+      g_cancellable_disconnect (g_task_get_cancellable (task), run->cancel_id);
+      run->cancel_id = 0;
+    }
   g_object_ref (task);
   g_hash_table_remove (self->running, run->key);
   if (run->op->state == GCAL_CONFERENCE_OPERATION_DONE)
@@ -327,6 +330,7 @@ static void write_calendar (GTask *task);
 static void begin_remote (GTask *task);
 static void split_drive (GTask *task);
 static gboolean split_restore (GTask *task);
+static GcalConferenceConnection *lookup_connection (GcalConferenceManager *self, const char *uuid, GError **error);
 
 static void
 on_cleanup (GObject *source, GAsyncResult *result, gpointer data)
@@ -386,7 +390,9 @@ cleanup (GTask *task)
           !gcal_conference_store_owned_matches (self->store, run->op, &error))
         { attention (task, GCAL_CONFERENCE_ERROR_CONFLICT); return; }
     }
-  if (!resource || (!run->cleanup_current && same_resource (run->op->resource, resource)))
+  if (!resource ||
+      (run->cleanup_current && same_resource (run->op->previous_resource, resource)) ||
+      (!run->cleanup_current && same_resource (run->op->resource, resource)))
     {
       if (transition (task, GCAL_CONFERENCE_OPERATION_DONE))
         finish_run (task, NULL);
@@ -1045,7 +1051,35 @@ on_remote_updated (GObject *source, GAsyncResult *result, gpointer data)
   SaveRun *run = g_task_get_task_data (task);
   g_autoptr (GError) error = NULL;
   GcalConferenceResource *resource = gcal_conference_provider_update_finish (GCAL_CONFERENCE_PROVIDER (source), result, &error);
-  if (!resource || !same_resource (resource, run->op->resource) ||
+  if (!resource)
+    {
+      if (error && error->domain == GCAL_CONFERENCE_ERROR &&
+          (error->code == GCAL_CONFERENCE_ERROR_AUTH_REQUIRED || error->code == GCAL_CONFERENCE_ERROR_INELIGIBLE ||
+           error->code == GCAL_CONFERENCE_ERROR_UNSUPPORTED || error->code == GCAL_CONFERENCE_ERROR_REMOTE_FAILURE ||
+           error->code == GCAL_CONFERENCE_ERROR_IDENTITY_MISMATCH))
+        {
+          /* Confirmed pre-flight refusal: the remote meeting was not mutated. */
+          GcalConferenceRefusal refusal = gcal_conference_result_get_refusal (result, error);
+          run->op->remote_update_attempted = FALSE;
+          if (run->first_attempt)
+            {
+              run->op->reason = error->code;
+              run->op->refusal = refusal;
+              if (transition (task, GCAL_CONFERENCE_OPERATION_DONE))
+                {
+                  run->refusal = run->op->refusal;
+                  finish_run (task, g_steal_pointer (&error));
+                }
+              return;
+            }
+          if (transition (task, GCAL_CONFERENCE_OPERATION_PREPARED))
+            stop_for_user (task, error->code, refusal, 0, 0);
+          return;
+        }
+      attention (task, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
+      return;
+    }
+  if (!same_resource (resource, run->op->resource) ||
       !gcal_conference_provider_owns_resource (run->provider, run->connection, resource))
     {
       g_clear_pointer (&resource, gcal_conference_resource_free);
@@ -1107,8 +1141,18 @@ on_fused_saved (GObject *source, GAsyncResult *result, gpointer data)
             }
           return;
         }
-      run->op->reason = unknown ? GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME : error->code;
-      if (transition (task, unknown ? GCAL_CONFERENCE_OPERATION_SAVE_UNKNOWN : GCAL_CONFERENCE_OPERATION_NEEDS_ATTENTION)) finish_run (task, NULL);
+      if (unknown)
+        {
+          run->op->reason = GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME;
+          if (transition (task, GCAL_CONFERENCE_OPERATION_SAVE_UNKNOWN))
+            finish_run (task, NULL);
+        }
+      else
+        {
+          GcalConferenceRefusal refusal = gcal_conference_result_get_refusal (result, error);
+          if (transition (task, GCAL_CONFERENCE_OPERATION_PREPARED))
+            stop_for_user (task, error->code, refusal, 0, 0);
+        }
       return;
     }
   if (!receipt->event_uid || !*receipt->event_uid || !gcal_conference_provider_owns_resource (run->provider, run->connection, receipt->resource))
@@ -1403,6 +1447,23 @@ operation_overlaps_event (GcalConferenceOperation *op, const char *source_uid, c
          !rid || !*rid || !op->recurrence_id || !*op->recurrence_id || g_strcmp0 (op->recurrence_id, rid) == 0;
 }
 static gboolean
+has_running_event_operation (GcalConferenceManager *self, const char *source, const char *uid, const char *rid, GcalRecurrenceModType mod, GTask *ignore)
+{
+  GHashTableIter iter;
+  gpointer val;
+  g_hash_table_iter_init (&iter, self->running);
+  while (g_hash_table_iter_next (&iter, NULL, &val))
+    {
+      GTask *running = val;
+      if (running == ignore)
+        continue;
+      SaveRun *run = g_task_get_task_data (running);
+      if (run && run->op && operation_overlaps_event (run->op, source, uid, rid, mod))
+        return TRUE;
+    }
+  return FALSE;
+}
+static gboolean
 has_pending_event_operation (GcalConferenceManager *self, GcalEvent *event, GcalRecurrenceModType mod)
 {
   const char *source = e_source_get_uid (gcal_calendar_get_source (gcal_event_get_calendar (event)));
@@ -1589,12 +1650,14 @@ split_rebased_snapshot (GcalConferenceOperation *op, const char *text, gboolean 
   if (future && op->saved_event_uid) e_cal_component_set_uid (component, op->saved_event_uid);
   return component_string (e_cal_component_get_icalcomponent (component));
 }
-static void
+static gboolean
 split_action_add (SplitRun *split, GVariantBuilder *actions, const char *branch, guint kind, ECalComponent *before,
                   ECalComponent *desired, gboolean calendar_bound)
 {
   ECalComponent *target = desired ? desired : before;
   g_autofree char *rid = split_rid (split, target);
+  if (!rid)
+    return FALSE;
   g_autofree char *old = before ? component_string (e_cal_component_get_icalcomponent (before)) : g_strdup ("");
   g_autofree char *next = desired ? component_string (e_cal_component_get_icalcomponent (desired)) : g_strdup ("");
   guint mod = *rid ? (kind == GCAL_CALENDAR_WRITE_REMOVE ? GCAL_RECURRENCE_MOD_ONLY_THIS_STORED : GCAL_RECURRENCE_MOD_THIS_ONLY) : GCAL_RECURRENCE_MOD_ALL;
@@ -1608,6 +1671,7 @@ split_action_add (SplitRun *split, GVariantBuilder *actions, const char *branch,
   g_variant_builder_add (&action, "{sv}", "desired_ics", g_variant_new_string (next));
   g_variant_builder_add (&action, "{sv}", "calendar_bound", g_variant_new_boolean (calendar_bound));
   g_variant_builder_add_value (actions, g_variant_builder_end (&action));
+  return TRUE;
 }
 static gboolean
 split_freeze (GTask *task)
@@ -1634,39 +1698,60 @@ split_freeze (GTask *task)
   GVariantBuilder actions; g_variant_builder_init (&actions, G_VARIANT_TYPE ("aa{sv}"));
   gboolean bound = run->op->resource && (run->op->resource->capabilities & GCAL_CONFERENCE_CAPABILITY_CALENDAR_EVENT);
   for (guint i = 0; i < run->split->future->len; i++)
-    split_action_add (run->split, &actions, "future", GCAL_CALENDAR_WRITE_CREATE, NULL, g_ptr_array_index (run->split->future, i), bound && i == 0);
+    if (!split_action_add (run->split, &actions, "future", GCAL_CALENDAR_WRITE_CREATE, NULL, g_ptr_array_index (run->split->future, i), bound && i == 0))
+      goto storage_fail;
   if (!run->split->past->len)
-    split_action_add (run->split, &actions, "source", GCAL_CALENDAR_WRITE_REMOVE, g_ptr_array_index (run->split->before, 0), NULL, FALSE);
+    {
+      if (!split_action_add (run->split, &actions, "source", GCAL_CALENDAR_WRITE_REMOVE, g_ptr_array_index (run->split->before, 0), NULL, FALSE))
+        goto storage_fail;
+    }
   else
     {
       g_autoptr (GHashTable) past = split_array_map (run->split, run->split->past);
+      if (!past)
+        goto storage_fail;
       for (guint i = 0; i < run->split->before->len; i++)
         {
           ECalComponent *before = g_ptr_array_index (run->split->before, i);
           g_autofree char *rid = split_rid (run->split, before);
+          if (!rid)
+            goto storage_fail;
           ECalComponent *desired = NULL;
           for (guint j = 0; j < run->split->past->len; j++)
             {
               ECalComponent *candidate = g_ptr_array_index (run->split->past, j);
               g_autofree char *candidate_rid = split_rid (run->split, candidate);
+              if (!candidate_rid)
+                goto storage_fail;
               if (!g_strcmp0 (rid, candidate_rid)) { desired = candidate; break; }
             }
           g_autofree char *old = component_string (e_cal_component_get_icalcomponent (before));
           if (!*rid || g_strcmp0 (old, g_hash_table_lookup (past, rid)))
-            split_action_add (run->split, &actions, "source", desired ? GCAL_CALENDAR_WRITE_UPDATE : GCAL_CALENDAR_WRITE_REMOVE, before, desired, FALSE);
+            if (!split_action_add (run->split, &actions, "source", desired ? GCAL_CALENDAR_WRITE_UPDATE : GCAL_CALENDAR_WRITE_REMOVE, before, desired, FALSE))
+              goto storage_fail;
         }
       /* The planner may create a source exception explicitly; support that
        * without ever inferring removal of an unplanned detached record. */
       g_autoptr (GHashTable) original = split_array_map (run->split, run->split->before);
+      if (!original)
+        goto storage_fail;
       for (guint i = 1; i < run->split->past->len; i++)
         {
           ECalComponent *component = g_ptr_array_index (run->split->past, i);
           g_autofree char *rid = split_rid (run->split, component);
-          if (!g_hash_table_contains (original, rid)) split_action_add (run->split, &actions, "source", GCAL_CALENDAR_WRITE_CREATE, NULL, component, FALSE);
+          if (!rid)
+            goto storage_fail;
+          if (!g_hash_table_contains (original, rid))
+            if (!split_action_add (run->split, &actions, "source", GCAL_CALENDAR_WRITE_CREATE, NULL, component, FALSE))
+              goto storage_fail;
         }
     }
   run->op->split_actions = g_variant_ref_sink (g_variant_builder_end (&actions));
   return transition (task, GCAL_CONFERENCE_OPERATION_REMOTE_READY);
+storage_fail:
+  g_variant_builder_clear (&actions);
+  attention (task, GCAL_CONFERENCE_ERROR_STORAGE);
+  return FALSE;
 }
 static GHashTable *
 split_expected (SaveRun *run, gboolean future, guint cursor)
@@ -1676,13 +1761,12 @@ split_expected (SaveRun *run, gboolean future, guint cursor)
   for (guint i = 0; i < cursor; i++)
     {
       g_autoptr (GVariant) action = g_variant_get_child_value (run->op->split_actions, i);
-      const char *branch, *rid, *desired; guint kind;
-      g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "rid", "&s", &rid);
-      g_variant_lookup (action, "kind", "u", &kind); g_variant_lookup (action, "desired_ics", "&s", &desired);
-      if ((!g_strcmp0 (branch, "future")) != future) continue;
-      if (kind == GCAL_CALENDAR_WRITE_REMOVE)
-        { if (!*rid) g_hash_table_remove_all (map); else g_hash_table_remove (map, rid); }
-      else g_hash_table_replace (map, g_strdup (rid), split_rebased_snapshot (run->op, desired, future));
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL)) continue;
+      if ((!g_strcmp0 (parsed.branch, "future")) != future) continue;
+      if (parsed.kind == GCAL_CALENDAR_WRITE_REMOVE)
+        { if (!*parsed.rid) g_hash_table_remove_all (map); else g_hash_table_remove (map, parsed.rid); }
+      else g_hash_table_replace (map, g_strdup (parsed.rid), split_rebased_snapshot (run->op, parsed.desired_ics, future));
     }
   return map;
 }
@@ -1726,10 +1810,10 @@ split_room (SaveRun *run, gboolean future, const char *rid)
   for (guint i = 0; run->op->split_actions && i < g_variant_n_children (run->op->split_actions); i++)
     {
       g_autoptr (GVariant) action = g_variant_get_child_value (run->op->split_actions, i);
-      const char *branch, *action_rid; gboolean bound = FALSE;
-      g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "rid", "&s", &action_rid);
-      g_variant_lookup (action, "calendar_bound", "b", &bound);
-      if ((bound || split_fused_amendment (run->op, action)) && !g_strcmp0 (branch, "future") && !g_strcmp0 (action_rid, rid)) return NULL;
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL)) continue;
+      if ((parsed.calendar_bound || split_fused_amendment (run->op, action)) && !g_strcmp0 (parsed.branch, "future") &&
+          !g_strcmp0 (parsed.rid, rid)) return NULL;
     }
   return run->op->resource;
 }
@@ -1740,9 +1824,9 @@ split_record_matches_as (SaveRun *run, const char *rid, const char *text, const 
   for (guint i = 0; !changed && run->op->split_actions && i < cursor; i++)
     {
       g_autoptr (GVariant) action = g_variant_get_child_value (run->op->split_actions, i);
-      const char *branch, *action_rid;
-      g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "rid", "&s", &action_rid);
-      changed = !g_strcmp0 (branch, "source") && !g_strcmp0 (action_rid, rid);
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL)) continue;
+      changed = !g_strcmp0 (parsed.branch, "source") && !g_strcmp0 (parsed.rid, rid);
     }
   if (!split_snapshot_equal (run, text, seen, changed, future)) return FALSE;
   /* That comparison sets the future room's details aside, as a server may
@@ -1769,9 +1853,11 @@ split_maps_equal (SaveRun *run, GHashTable *expected, GHashTable *actual, gboole
 static gboolean
 split_action_target (GVariant *action, const char **branch, const char **rid, guint *kind)
 {
+  GcalConferenceSplitAction parsed;
   *branch = NULL; *rid = NULL; *kind = G_MAXUINT;
-  return g_variant_lookup (action, "branch", "&s", branch) && g_variant_lookup (action, "rid", "&s", rid) &&
-         g_variant_lookup (action, "kind", "u", kind);
+  if (!gcal_conference_split_action_parse (action, &parsed, NULL)) return FALSE;
+  *branch = parsed.branch; *rid = parsed.rid; *kind = parsed.kind;
+  return TRUE;
 }
 /* #69: the past series of an owned Meet room is Google's event, and Google
  * has ended it (its truncation, the source master's UPDATE, is confirmed):
@@ -1946,14 +2032,12 @@ split_edit_is_safe (SaveRun *run, GHashTable *expected, GHashTable *seen, gboole
       for (guint i = 0; i < g_variant_n_children (run->op->split_actions); i++)
         {
           g_autoptr (GVariant) action = g_variant_get_child_value (run->op->split_actions, i);
-          const char *branch, *action_rid, *before, *desired; guint kind;
-          g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "rid", "&s", &action_rid);
-          g_variant_lookup (action, "kind", "u", &kind);
-          g_variant_lookup (action, "before_ics", "&s", &before); g_variant_lookup (action, "desired_ics", "&s", &desired);
-          if ((!g_strcmp0 (branch, "future")) != future || g_strcmp0 (action_rid, rid)) continue;
-          if (kind == GCAL_CALENDAR_WRITE_REMOVE && i >= cursor) return FALSE;
-          if (!*before) continue;
-          g_autoptr (GHashTable) written = split_changed_fields (before, desired);
+          GcalConferenceSplitAction parsed;
+          if (!gcal_conference_split_action_parse (action, &parsed, NULL)) return FALSE;
+          if ((!g_strcmp0 (parsed.branch, "future")) != future || g_strcmp0 (parsed.rid, rid)) continue;
+          if (parsed.kind == GCAL_CALENDAR_WRITE_REMOVE && i >= cursor) return FALSE;
+          if (!*parsed.before_ics) continue;
+          g_autoptr (GHashTable) written = split_changed_fields (parsed.before_ics, parsed.desired_ics);
           if (!written) return FALSE;
           GHashTableIter fields; gpointer name;
           g_hash_table_iter_init (&fields, written);
@@ -2041,19 +2125,19 @@ split_carry (SaveRun *run, GHashTable *source_before, guint cursor, GHashTable *
   for (guint i = cursor; actions && i < g_variant_n_children (actions); i++)
     {
       g_autoptr (GVariant) action = g_variant_get_child_value (actions, i);
-      const char *branch, *rid;
-      g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "rid", "&s", &rid);
-      pending |= !g_strcmp0 (branch, "source") && !*rid;
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL)) return FALSE;
+      pending |= !g_strcmp0 (parsed.branch, "source") && !*parsed.rid;
     }
   if (!pending || !source_before || !run->split->source_seen) return TRUE;
   g_autoptr (GHashTable) origin = split_array_map (run->split, run->split->before);
   for (guint i = 0; origin && i < g_variant_n_children (actions); i++)
     {
       g_autoptr (GVariant) action = g_variant_get_child_value (actions, i);
-      const char *branch, *rid, *desired; guint kind;
-      g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "rid", "&s", &rid);
-      g_variant_lookup (action, "kind", "u", &kind); g_variant_lookup (action, "desired_ics", "&s", &desired);
-      if (g_strcmp0 (branch, "future") || kind != GCAL_CALENDAR_WRITE_CREATE) continue;
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL)) return FALSE;
+      if (g_strcmp0 (parsed.branch, "future") || parsed.kind != GCAL_CALENDAR_WRITE_CREATE) continue;
+      const char *rid = parsed.rid, *desired = parsed.desired_ics;
       const char *from = g_hash_table_contains (source_before, rid) ? rid : "";
       const char *planned = g_hash_table_lookup (source_before, from), *observed = g_hash_table_lookup (run->split->source_seen, from);
       const char *base = g_hash_table_lookup (origin, from);
@@ -2261,7 +2345,7 @@ split_complete (GTask *task)
 {
   SaveRun *run = g_task_get_task_data (task); GcalConferenceManager *self = g_task_get_source_object (task);
   g_autoptr (GError) error = NULL;
-  const char *past_master = run->op->split_source_removed || !run->split->source_seen ? NULL : g_hash_table_lookup (run->split->source_seen, "");
+  const char *past_master = run->op->split_source_removed || !run->split || !run->split->source_seen ? NULL : g_hash_table_lookup (run->split->source_seen, "");
   if (!run->op->split_source_committed && !gcal_conference_store_commit_split_source (self->store, run->op, past_master, &error))
     { finish_run (task, g_steal_pointer (&error)); return; }
   if (run->op->split_source_removed && run->op->previous_resource &&
@@ -2277,8 +2361,10 @@ split_action_confirmed (GTask *task)
   if (run->op->split_action_index == 1)
     {
       g_autoptr (GVariant) action = g_variant_get_child_value (run->op->split_actions, 0);
-      const char *desired; g_variant_lookup (action, "desired_ics", "&s", &desired);
-      g_autofree char *revision = split_rebased_snapshot (run->op, desired, TRUE);
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL))
+        { run->op->split_action_index--; attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return; }
+      g_autofree char *revision = split_rebased_snapshot (run->op, parsed.desired_ics, TRUE);
       if (!gcal_conference_store_commit_split_future (self->store, run->op, revision, &error))
         { run->op->split_action_index--; finish_run (task, g_steal_pointer (&error)); return; }
     }
@@ -3055,12 +3141,11 @@ split_fused_carry (GTask *task, ECalComponent *desired, const char *stored, cons
 static gboolean
 split_fused_future (GcalConferenceOperation *op, GVariant *action)
 {
-  const char *branch, *rid; guint kind; gboolean bound = FALSE;
-  if (!meet_event_room (op->resource) || !split_action_target (action, &branch, &rid, &kind) ||
-      g_strcmp0 (branch, "future") || kind != GCAL_CALENDAR_WRITE_CREATE)
+  GcalConferenceSplitAction parsed;
+  if (!meet_event_room (op->resource) || !gcal_conference_split_action_parse (action, &parsed, NULL) ||
+      g_strcmp0 (parsed.branch, "future") || parsed.kind != GCAL_CALENDAR_WRITE_CREATE)
     return FALSE;
-  g_variant_lookup (action, "calendar_bound", "b", &bound);
-  return *rid || bound;
+  return *parsed.rid || parsed.calendar_bound;
 }
 static void
 split_after_checks (GTask *task)
@@ -3095,20 +3180,19 @@ split_after_checks (GTask *task)
       /* Finishing overwrites other changes, so the action in flight is told by
        * what exists: a CREATE seen, a REMOVE gone, an UPDATE holding its text. */
       g_autoptr (GVariant) action = g_variant_get_child_value (op->split_actions, cursor);
-      const char *branch, *rid, *desired; guint kind;
-      g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "rid", "&s", &rid);
-      g_variant_lookup (action, "kind", "u", &kind); g_variant_lookup (action, "desired_ics", "&s", &desired);
-      gboolean future = !g_strcmp0 (branch, "future");
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL)) { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return; }
+      gboolean future = !g_strcmp0 (parsed.branch, "future");
       GHashTable *seen = future ? run->split->future_seen : run->split->source_seen;
-      const char *now = seen ? g_hash_table_lookup (seen, rid) : NULL;
-      g_autofree char *after = split_rebased_snapshot (op, desired, future);
-      gboolean applied = kind == GCAL_CALENDAR_WRITE_CREATE ? now != NULL :
-                         kind == GCAL_CALENDAR_WRITE_REMOVE ? (*rid ? !now : !seen || !g_hash_table_size (seen)) :
-                         now && split_record_matches (run, rid, after, now, future, cursor + 1);
+      const char *now = seen ? g_hash_table_lookup (seen, parsed.rid) : NULL;
+      g_autofree char *after = split_rebased_snapshot (op, parsed.desired_ics, future);
+      gboolean applied = parsed.kind == GCAL_CALENDAR_WRITE_CREATE ? now != NULL :
+                         parsed.kind == GCAL_CALENDAR_WRITE_REMOVE ? (*parsed.rid ? !now : !seen || !g_hash_table_size (seen)) :
+                         now && split_record_matches (run, parsed.rid, after, now, future, cursor + 1);
       if (applied) { split_action_confirmed (task); return; }
       /* A Meet occurrence's change not seen yet is asked of Google again,
        * which never sends it twice (#76). */
-      if (kind == GCAL_CALENDAR_WRITE_CREATE && !split_fused_amendment (op, action)) { attention (task, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME); return; }
+      if (parsed.kind == GCAL_CALENDAR_WRITE_CREATE && !split_fused_amendment (op, action)) { attention (task, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME); return; }
       run->split->recovering = FALSE;
     }
   if (finishing && !run->split->recovering && !split_consent_holds (run))
@@ -3121,7 +3205,8 @@ split_after_checks (GTask *task)
           split_maps_equal (run, future_after, run->split->future_seen, TRUE, cursor + 1))
         { split_action_confirmed (task); return; }
       g_autoptr (GVariant) action = g_variant_get_child_value (op->split_actions, cursor);
-      guint kind; g_variant_lookup (action, "kind", "u", &kind);
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (action, &parsed, NULL)) { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return; }
       /* After an edit made elsewhere the bytes never match: an action is
        * recognized by what it changes. An UPDATE's own fields count as changed
        * against the state before it, and a CREATE or REMOVE changes which
@@ -3132,7 +3217,7 @@ split_after_checks (GTask *task)
       if (split_edit_is_safe (run, source_after, run->split->source_seen, FALSE, cursor + 1) &&
           split_edit_is_safe (run, future_after, run->split->future_seen, TRUE, cursor + 1))
         { split_action_confirmed (task); return; }
-      if ((kind == GCAL_CALENDAR_WRITE_CREATE && !split_fused_amendment (op, action)) ||
+      if ((parsed.kind == GCAL_CALENDAR_WRITE_CREATE && !split_fused_amendment (op, action)) ||
           !(source_matches || split_edit_is_safe (run, source_before, run->split->source_seen, FALSE, cursor)) ||
           !(future_matches || split_edit_is_safe (run, future_before, run->split->future_seen, TRUE, cursor)))
         { attention (task, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME); return; }
@@ -3154,9 +3239,9 @@ split_after_checks (GTask *task)
       op->cancel_requested = TRUE;
       if (!op->resource) { if (transition (task, GCAL_CONFERENCE_OPERATION_DONE)) finish_run (task, NULL); return; }
       g_autoptr (GVariant) first = g_variant_get_child_value (op->split_actions, 0);
-      const char *uid, *revision;
-      g_variant_lookup (first, "uid", "&s", &uid); g_variant_lookup (first, "desired_ics", "&s", &revision);
-      if (!gcal_conference_store_keep_staged_split_room (self->store, op, uid, revision, &error)) { finish_run (task, g_steal_pointer (&error)); return; }
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (first, &parsed, NULL)) { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return; }
+      if (!gcal_conference_store_keep_staged_split_room (self->store, op, parsed.uid, parsed.desired_ics, &error)) { finish_run (task, g_steal_pointer (&error)); return; }
       finish_run (task, NULL);
       return;
     }
@@ -3212,7 +3297,8 @@ split_after_checks (GTask *task)
             }
           g_autoptr (GcalConferenceRequest) request = gcal_conference_request_new (op->uuid, gcal_event_get_summary (event),
             gcal_event_get_date_start (event), gcal_event_get_date_end (event),
-            g_time_zone_get_identifier (g_date_time_get_timezone (gcal_event_get_date_start (event))), TRUE);
+            g_time_zone_get_identifier (g_date_time_get_timezone (gcal_event_get_date_start (event))),
+            e_cal_component_has_recurrences (g_ptr_array_index (run->split->future, 0)));
           if (run->split->recovering)
             {
               if (!(gcal_conference_provider_get_capabilities (run->provider) & GCAL_CONFERENCE_CAPABILITY_RECONCILE_CREATE))
@@ -3236,38 +3322,36 @@ split_after_checks (GTask *task)
   for (guint i = 0; i < cursor; i++)
     {
       g_autoptr (GVariant) written = g_variant_get_child_value (op->split_actions, i);
-      const char *branch, *rid; guint mod;
-      g_variant_lookup (written, "branch", "&s", &branch); g_variant_lookup (written, "rid", "&s", &rid);
-      g_variant_lookup (written, "mod", "u", &mod);
-      GVariant *entry = !g_strcmp0 (branch, "future") ? g_hash_table_lookup (carried, rid) : NULL;
+      GcalConferenceSplitAction parsed;
+      if (!gcal_conference_split_action_parse (written, &parsed, NULL)) { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return; }
+      GVariant *entry = !g_strcmp0 (parsed.branch, "future") ? g_hash_table_lookup (carried, parsed.rid) : NULL;
       if (!entry) continue;
       const char *text; g_variant_get_child (entry, 1, "&s", &text);
       g_autoptr (ECalComponent) component = e_cal_component_new_from_string (text);
       if (!component) { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return; }
       /* A calendar that keeps rewriting what is carried never settles. */
       if (run->split->carries++ >= 2 * g_variant_n_children (op->split_actions)) { attention (task, GCAL_CONFERENCE_ERROR_CONFLICT); return; }
-      split_journal_carry (op, rid, entry);
+      split_journal_carry (op, parsed.rid, entry);
       if (!transition (task, GCAL_CONFERENCE_OPERATION_REMOTE_READY)) return;
       /* A future record Google wrote takes it through Google (#79). */
       if (split_fused_future (op, written))
         {
           const char *stored; g_variant_get_child (entry, 0, "&s", &stored);
-          split_fused_carry (task, component, stored, rid);
+          split_fused_carry (task, component, stored, parsed.rid);
           return;
         }
       gcal_calendar_write_backend_run_guarded_async (gcal_manager_get_write_backend (self->calendar_manager), GCAL_CALENDAR_WRITE_UPDATE,
-        run->target, NULL, component, mod, NULL, split_carried, g_object_ref (task));
+        run->target, NULL, component, parsed.mod, NULL, split_carried, g_object_ref (task));
       return;
     }
   if (cursor == g_variant_n_children (op->split_actions)) { split_complete (task); return; }
   g_autoptr (GVariant) action = g_variant_get_child_value (op->split_actions, cursor);
-  const char *branch, *desired, *before; guint kind, mod; gboolean bound;
-  g_variant_lookup (action, "branch", "&s", &branch); g_variant_lookup (action, "kind", "u", &kind);
-  g_variant_lookup (action, "mod", "u", &mod); g_variant_lookup (action, "desired_ics", "&s", &desired);
-  g_variant_lookup (action, "before_ics", "&s", &before); g_variant_lookup (action, "calendar_bound", "b", &bound);
-  if (bound) { attention (task, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME); return; }
+  GcalConferenceSplitAction parsed;
+  if (!gcal_conference_split_action_parse (action, &parsed, NULL)) { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return; }
+  const char *branch = parsed.branch, *desired = parsed.desired_ics, *before = parsed.before_ics, *action_rid = parsed.rid;
+  guint kind = parsed.kind, mod = parsed.mod;
+  if (parsed.calendar_bound) { attention (task, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME); return; }
   g_autofree char *snapshot = split_rebased_snapshot (op, kind == GCAL_CALENDAR_WRITE_REMOVE ? before : desired, !g_strcmp0 (branch, "future"));
-  const char *action_rid; g_variant_lookup (action, "rid", "&s", &action_rid);
   const char *planned = !g_strcmp0 (branch, "source") && kind == GCAL_CALENDAR_WRITE_UPDATE && source_before ? g_hash_table_lookup (source_before, action_rid) : NULL;
   const char *observed = planned && run->split->source_seen ? g_hash_table_lookup (run->split->source_seen, action_rid) : NULL;
   /* Finishing anyway writes the plan (with the attendees as they are), never
@@ -3400,6 +3484,8 @@ split_restore (GTask *task)
     { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return FALSE; }
   run->original = gcal_event_new (run->target, g_ptr_array_index (run->split->before, 0), NULL);
   run->edited = gcal_event_new (run->target, g_ptr_array_index (run->split->future, 0), NULL);
+  if (!run->original || !run->edited)
+    { attention (task, GCAL_CONFERENCE_ERROR_STORAGE); return FALSE; }
   run->split->recovering = run->op->state == GCAL_CONFERENCE_OPERATION_SAVING || run->op->state == GCAL_CONFERENCE_OPERATION_SAVE_UNKNOWN ||
     run->op->state == GCAL_CONFERENCE_OPERATION_CREATING || run->op->state == GCAL_CONFERENCE_OPERATION_CREATE_UNKNOWN;
   if (run->op->connection_uuid)
@@ -3481,9 +3567,13 @@ split_planned (GObject *source, GAsyncResult *result, gpointer data)
   if (!run->op->split_before_set_ics || !run->op->split_past_set_ics)
     { finish_run (task, g_error_new_literal (GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "The series timezone cannot be resolved safely")); return; }
   g_clear_object (&run->original); run->original = gcal_event_new (run->target, g_ptr_array_index (run->split->before, 0), NULL);
+  if (!run->original)
+    { finish_run (task, g_error_new_literal (GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE, "The original series event could not be loaded")); return; }
   for (guint i = 0; i < run->split->future->len; i++)
     {
       g_autoptr (GcalEvent) event = gcal_event_new (run->target, g_ptr_array_index (run->split->future, i), NULL);
+      if (!event)
+        { finish_run (task, g_error_new_literal (GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE, "The future series event could not be loaded")); return; }
       g_autofree char *uri = gcal_conference_event_dup_join_uri (event);
       if (run->op->previous_resource || run->choice->kind != GCAL_CONFERENCE_CHOICE_KEEP)
         {
@@ -3501,6 +3591,8 @@ split_planned (GObject *source, GAsyncResult *result, gpointer data)
     { finish_run (task, g_error_new_literal (GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "The series timezone cannot be resolved safely")); return; }
   g_free (run->op->before_ics); run->op->before_ics = event_string (run->original);
   g_clear_object (&run->edited); run->edited = gcal_event_new (run->target, g_ptr_array_index (run->split->future, 0), NULL);
+  if (!run->edited)
+    { finish_run (task, g_error_new_literal (GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE, "The future series event could not be loaded")); return; }
   g_free (run->op->desired_ics); run->op->desired_ics = event_string (run->edited);
   GcalEventOrganizer *old_organizer = gcal_event_get_organizer (run->original), *new_organizer = gcal_event_get_organizer (run->edited);
   if (old_organizer && (!new_organizer ||
@@ -3524,7 +3616,8 @@ split_start (GTask *task, GcalEvent *original, GcalEvent *edited, GcalCalendar *
       g_strcmp0 (uid, e_cal_component_get_uid (gcal_event_get_component (edited))) || has_pending_event_operation (self, original, GCAL_RECURRENCE_MOD_ALL))
     { reject_save (task, GCAL_CONFERENCE_ERROR_CONFLICT, "Resolve pending operations and keep future meetings in their original calendar"); return; }
   g_autofree char *key = event_key (source, uid, "");
-  if (g_hash_table_contains (self->running, key))
+  if (g_hash_table_contains (self->running, key) ||
+      has_running_event_operation (self, source, uid, "", GCAL_RECURRENCE_MOD_ALL, NULL))
     { reject_save (task, GCAL_CONFERENCE_ERROR_CONFLICT, "A whole-series operation is already running"); return; }
   SaveRun *run = g_new0 (SaveRun, 1); run->op = gcal_conference_operation_new ();
   run->original = gcal_event_new_from_event (original); run->edited = gcal_event_new_from_event (edited);
@@ -3616,12 +3709,19 @@ gcal_conference_manager_save_async (GcalConferenceManager *self, GcalEvent *orig
   if (active)
     {
       SaveRun *pending = g_task_get_task_data (active);
-      if (g_strcmp0 (pending->intent, intent) || pending->choice->kind != choice->kind ||
+      if (pending->op->removing || pending->op->cleanup_only || pending->op->split_series ||
+          pending->choice->replace_external != choice->replace_external ||
+          g_strcmp0 (pending->intent, intent) || pending->choice->kind != choice->kind ||
           g_strcmp0 (pending->choice->connection_uuid, choice->connection_uuid) || pending->op->mod != mod ||
           g_strcmp0 (pending->op->target_uid, e_source_get_uid (gcal_calendar_get_source (target))))
         reject_save (task, GCAL_CONFERENCE_ERROR_CONFLICT, "Another save is pending for this event");
       else
         g_ptr_array_add (pending->waiters, g_object_ref (task));
+      return;
+    }
+  if (has_running_event_operation (self, e_source_get_uid (gcal_calendar_get_source (source)), uid, rid, mod, NULL))
+    {
+      reject_save (task, GCAL_CONFERENCE_ERROR_CONFLICT, "Another save is pending for this event");
       return;
     }
   for (guint i = 0; i < g_list_model_get_n_items (G_LIST_MODEL (self->pending)); i++)
@@ -3634,7 +3734,8 @@ gcal_conference_manager_save_async (GcalConferenceManager *self, GcalEvent *orig
         {
           /* Only an identical staged intent can observe the previous result;
            * a changed edit must never be reported as already saved. */
-          if (!same_event || g_strcmp0 (pending->intent_ics, intent) || pending->choice_kind != choice->kind ||
+          if (!same_event || pending->removing || pending->cleanup_only || pending->split_series ||
+              g_strcmp0 (pending->intent_ics, intent) || pending->choice_kind != choice->kind ||
               pending->mod != mod || g_strcmp0 (pending->target_uid, e_source_get_uid (gcal_calendar_get_source (target))) ||
               (choice->kind == GCAL_CONFERENCE_CHOICE_CONNECTION && g_strcmp0 (pending->connection_uuid, choice->connection_uuid)))
             reject_save (task, GCAL_CONFERENCE_ERROR_CONFLICT, "Resolve the pending conference operation before changing this event");
@@ -3913,7 +4014,8 @@ remove_snapshot_async (GcalConferenceManager *self, GcalEvent *event, GcalRecurr
       g_task_return_error (task, g_steal_pointer (&error));
       return;
     }
-  if (has_pending_event_operation (self, event, mod) || g_hash_table_contains (self->running, run->key))
+  if (has_pending_event_operation (self, event, mod) || g_hash_table_contains (self->running, run->key) ||
+      has_running_event_operation (self, op->source_uid, op->event_uid, op->recurrence_id, mod, NULL))
     {
       reject_save (task, GCAL_CONFERENCE_ERROR_CONFLICT, "Resolve the pending calendar operation before removing this event");
       return;
@@ -3944,25 +4046,50 @@ on_series_removal_finished (GObject *source, GAsyncResult *result, gpointer data
   else
     g_task_return_error (task, g_steal_pointer (&error));
 }
+static ICalTimezone *
+resolve_calendar_timezone (const char *tzid, gpointer data, GCancellable *cancel, GError **error)
+{
+  ECalClient *client = data;
+  if (!tzid || !*tzid)
+    return client ? e_cal_client_get_default_timezone (client) : i_cal_timezone_get_utc_timezone ();
+  if (g_str_equal (tzid, "UTC"))
+    return i_cal_timezone_get_utc_timezone ();
+  ICalTimezone *zone = NULL;
+  if (client && E_IS_TIMEZONE_CACHE (client))
+    zone = e_timezone_cache_get_timezone (E_TIMEZONE_CACHE (client), tzid);
+  if (!zone)
+    zone = i_cal_timezone_get_builtin_timezone (tzid);
+  if (!zone)
+    zone = i_cal_timezone_get_builtin_timezone_from_tzid (tzid);
+  if (!zone && client)
+    zone = e_cal_client_tzlookup_cb (tzid, client, cancel, error);
+  return zone;
+}
 static gboolean
 instance_is_first_occurrence (GcalEvent *instance, ECalComponent *master)
 {
   ECalComponentRange *range = e_cal_component_get_recurid (gcal_event_get_component (instance));
-  ECalComponentDateTime *start = e_cal_component_get_dtstart (master);
+  ECalComponentDateTime *rid_datetime = range ? e_cal_component_range_get_datetime (range) : NULL;
+  ICalTime *value = rid_datetime ? e_cal_component_datetime_get_value (rid_datetime) : NULL;
+  GcalCalendar *calendar = gcal_event_get_calendar (instance);
+  ECalClient *client = calendar ? gcal_calendar_get_client (calendar) : NULL;
   gboolean first = FALSE;
 
-  if (range && start)
+  if (master && value)
     {
-      ECalComponentDateTime *rid_datetime = e_cal_component_range_get_datetime (range);
-      ICalTime *rid = rid_datetime ? e_cal_component_datetime_get_value (rid_datetime) : NULL;
-      ICalTime *dtstart = e_cal_component_datetime_get_value (start);
-      first = rid && dtstart && i_cal_time_compare (rid, dtstart) == 0;
+      g_autoptr (ICalTime) rid = i_cal_time_clone (value);
+      const char *tzid = e_cal_component_datetime_get_tzid (rid_datetime);
+      if (tzid && !i_cal_time_is_date (rid) && !i_cal_time_is_utc (rid))
+        {
+          ICalTimezone *zone = resolve_calendar_timezone (tzid, client, NULL, NULL);
+          if (zone)
+            i_cal_time_set_timezone (rid, zone);
+        }
+      first = e_cal_util_is_first_instance (master, rid, resolve_calendar_timezone, client);
     }
 
   if (range)
     e_cal_component_range_free (range);
-  if (start)
-    e_cal_component_datetime_free (start);
   return first;
 }
 static void
@@ -4424,7 +4551,7 @@ recover_next (GTask *task)
         continue;
       g_autoptr (GcalCalendar) calendar = find_calendar (self, op->target_uid ? op->target_uid : op->source_uid);
       /* Stopping a split's time zone follow-up needs no calendar; doing it does. */
-      gboolean cleanup_only = op->rezone_pending ? op->cancel_requested :
+      gboolean cleanup_only = op->rezone_pending ? (op->cancel_requested && op->calendar_committed) :
                               op->cleanup_only || op->calendar_committed || (op->cancel_requested && op->state == GCAL_CONFERENCE_OPERATION_REMOTE_READY);
       if ((!calendar || !gcal_calendar_get_client (calendar)) && !cleanup_only)
         continue; /* account may arrive later; leave the operation visible */
@@ -4449,7 +4576,10 @@ recover_next (GTask *task)
         }
       if (op->split_series)
         {
-          if (split_restore (child)) start_checks (child);
+          if (op->calendar_committed)
+            split_complete (child);
+          else if (split_restore (child))
+            start_checks (child);
           return;
         }
       switch (op->state)
@@ -4468,14 +4598,6 @@ recover_next (GTask *task)
         case GCAL_CONFERENCE_OPERATION_CREATING:
         case GCAL_CONFERENCE_OPERATION_CREATE_UNKNOWN:
           {
-            if (op->cancel_requested && !op->remote_update_attempted)
-              {
-                /* The user chose to stop tracking an outcome this provider
-                 * cannot reconcile. The meeting may exist; do not recreate it. */
-                if (transition (child, GCAL_CONFERENCE_OPERATION_DONE))
-                  finish_run (child, NULL);
-                break;
-              }
             if (op->remote_update_attempted)
               {
                 attention (child, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
@@ -4485,13 +4607,27 @@ recover_next (GTask *task)
             GcalConferenceProvider *provider = run->connection ? g_hash_table_lookup (self->providers,
                                                                                       gcal_conference_connection_get_provider (run->connection))
                                                                : NULL;
+            gboolean can_reconcile = provider && (gcal_conference_provider_get_capabilities (provider) & GCAL_CONFERENCE_CAPABILITY_RECONCILE_CREATE);
+            if (op->cancel_requested && !can_reconcile)
+              {
+                /* The user chose to stop tracking an outcome this provider
+                 * cannot reconcile (or whose account is gone): nothing can
+                 * look for the meeting, which may exist. Do not recreate it. */
+                if (transition (child, GCAL_CONFERENCE_OPERATION_DONE))
+                  finish_run (child, NULL);
+                break;
+              }
+            /* A provider that can look is asked first, even for a cancelled
+             * create (docs/development/create-reconciliation.md): a meeting it
+             * finds is journaled and removed by on_reconciled_create, so
+             * cancelling never orphans one. */
             if (!provider || !run->connection)
               {
                 attention (child, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED);
                 break;
               }
             run->provider = g_object_ref (provider);
-            if (!(gcal_conference_provider_get_capabilities (provider) & GCAL_CONFERENCE_CAPABILITY_RECONCILE_CREATE))
+            if (!can_reconcile)
               {
                 attention (child, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
                 break;
@@ -4539,19 +4675,38 @@ recover_next (GTask *task)
                 break;
               }
           }
+          if (!op->removing && op->connection_uuid)
+            {
+              g_autoptr (GcalConferenceConnection) conn = lookup_connection (self, op->connection_uuid, NULL);
+              GcalConferenceProvider *provider = conn ? gcal_conference_manager_get_provider (self, gcal_conference_connection_get_provider (conn)) : NULL;
+              if (provider && GCAL_IS_CONFERENCE_CALENDAR_SERVICE (provider))
+                {
+                  if (restore_retry_snapshots (child))
+                    begin_fused_save (child);
+                  break;
+                }
+            }
           if (op->rezone_intent) rezone_check (child);
           else recover_saved_write (child);
           break;
         case GCAL_CONFERENCE_OPERATION_COMMITTED:
         case GCAL_CONFERENCE_OPERATION_CLEANUP_PENDING:
-          run->cleanup_current = op->cancel_requested && !op->calendar_committed;
+          run->cleanup_current = op->cancel_requested && !op->calendar_committed &&
+                                 op->resource && !same_resource (op->resource, op->previous_resource);
           cleanup (child);
           break;
         case GCAL_CONFERENCE_OPERATION_REMOTE_READY:
           if (op->cancel_requested)
             {
-              run->cleanup_current = TRUE;
-              cleanup (child);
+              run->cleanup_current = !op->calendar_committed && op->resource &&
+                                     !same_resource (op->resource, op->previous_resource);
+              if (!run->cleanup_current)
+                {
+                  if (transition (child, GCAL_CONFERENCE_OPERATION_DONE))
+                    finish_run (child, NULL);
+                }
+              else
+                cleanup (child);
             }
           else if (recovery->explicit_action)
             {
@@ -4847,7 +5002,7 @@ void
     {
       g_autofree char *bound = existing_uuid ? gcal_conference_store_dup_workstation_account (self->store, existing_uuid, &error) : NULL;
       const char *selected = account_key ? account_key : bound;
-      if (!selected || !live_account (self, selected, &error) || (bound && g_strcmp0 (bound, selected)))
+      if (error || !selected || !live_account (self, selected, &error) || (bound && g_strcmp0 (bound, selected)))
         {
           g_hash_table_remove (self->connection_requests, uuid);
           if (error) g_task_return_error (task, g_steal_pointer (&error));
@@ -4978,9 +5133,11 @@ resolve_operation_async (GcalConferenceManager *self, const char *uuid, gboolean
           g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT, "A calendar write or remote update may already have happened; check its status first");
           return;
         }
+      gboolean was_cancelled = op->cancel_requested;
       op->cancel_requested = TRUE;
       if (!gcal_conference_store_save_operation (self->store, op, &error))
         {
+          op->cancel_requested = was_cancelled;
           g_task_return_error (task, g_steal_pointer (&error));
           return;
         }
@@ -5073,9 +5230,12 @@ gcal_conference_manager_resolve_split_async (GcalConferenceManager *self, const 
                                              GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
 {
   g_autoptr (GTask) task = g_task_new (self, cancel, callback, data);
+  g_task_set_source_tag (task, gcal_conference_manager_resolve_split_async);
+  g_task_set_check_cancellable (task, FALSE);
+  if (g_task_return_error_if_cancelled (task))
+    return;
   g_autoptr (GcalConferenceOperation) op = find_pending_operation (self, uuid);
   g_autoptr (GError) error = NULL;
-  g_task_set_source_tag (task, gcal_conference_manager_resolve_split_async);
   g_autofree char *key = op ? event_key (op->source_uid, op->event_uid, op->recurrence_id) : NULL;
   guint offers = gcal_conference_manager_get_split_choices (self, uuid);
   if (!op || !offers || g_hash_table_contains (self->running, key))
@@ -5142,10 +5302,12 @@ gcal_conference_manager_resolve_outcome_async (GcalConferenceManager *self, cons
                                                GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
 {
   g_autoptr (GTask) task = g_task_new (self, cancel, callback, data);
-  g_autoptr (GcalConferenceOperation) op = find_pending_operation (self, uuid);
-  g_autoptr (GError) error = NULL;
   g_task_set_source_tag (task, gcal_conference_manager_resolve_outcome_async);
   g_task_set_check_cancellable (task, FALSE);
+  if (g_task_return_error_if_cancelled (task))
+    return;
+  g_autoptr (GcalConferenceOperation) op = find_pending_operation (self, uuid);
+  g_autoptr (GError) error = NULL;
   guint offers = gcal_conference_manager_get_outcome_choices (self, uuid);
   if (!offers)
     {
@@ -5305,8 +5467,9 @@ on_owned_checked (GObject *source, GAsyncResult *result, gpointer data)
   else if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     g_task_return_error (task, g_steal_pointer (&error));
   else
-    g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME, "The calendar could not be checked: %s",
-                             error ? error->message : "no answer");
+    /* The calendar's own message can carry its server URL, query string
+     * included; the caller learns only that the check failed. */
+    g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME, "The calendar could not be checked");
 }
 
 void

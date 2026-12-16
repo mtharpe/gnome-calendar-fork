@@ -189,6 +189,16 @@ parse_bytes (GBytes *body, JsonParser *parser)
   return root && JSON_NODE_HOLDS_OBJECT (root) ? json_node_get_object (root) : NULL;
 }
 static gboolean
+valid_path_segment (const char *id)
+{
+  if (!id || !*id || g_str_equal (id, ".") || g_str_equal (id, ".."))
+    return FALSE;
+  for (const unsigned char *p = (const unsigned char *) id; *p; p++)
+    if (*p < 0x20 || *p == 0x7f || *p == '/' || *p == '?' || *p == '#')
+      return FALSE;
+  return TRUE;
+}
+static gboolean
 is_google (GTask *task)
 {
   return g_str_equal (GCAL_CONFERENCE_CALENDAR_SERVICE (g_task_get_source_object (task))->provider, "meet");
@@ -224,6 +234,7 @@ preserve_google_attendee_metadata (Call *call, JsonObject *server)
 {
   g_autoptr (JsonParser) parser = json_parser_new ();
   JsonObject *payload = parse_bytes (call->payload, parser);
+  if (!payload) return FALSE;
   JsonNode *requested_node = json_object_get_member (payload, "attendees");
   if (!requested_node) return TRUE; /* An unchanged array is omitted entirely. */
   JsonNode *old_node = json_object_get_member (server, "attendees");
@@ -533,7 +544,7 @@ on_instances (GTask *task, JsonObject *list)
       return;
     }
   const char *id = string (held, "id");
-  if (c->retargeted || !id || !*id || !g_strcmp0 (id, c->event_id))
+  if (c->retargeted || !valid_path_segment (id) || !g_strcmp0 (id, c->event_id))
     {
       reject (task, c->mutated ? GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME : GCAL_CONFERENCE_ERROR_CONFLICT,
               "The occurrence could not be identified");
@@ -689,7 +700,7 @@ on_response (GObject *source, GAsyncResult *result, gpointer data)
     }
   if (mutation)
     c->mutated = TRUE;
-  if (mutation && c->deleting && status == 204)
+  if (mutation && c->deleting)
     {
       g_task_return_boolean (task, TRUE);
       return;
@@ -757,7 +768,7 @@ on_response (GObject *source, GAsyncResult *result, gpointer data)
       JsonNode *item = json_array_get_element (json_node_get_array (items), 0);
       event = JSON_NODE_HOLDS_OBJECT (item) ? json_node_get_object (item) : NULL;
       const char *id = string (event, "id");
-      if (!id || !*id)
+      if (!valid_path_segment (id))
         {
           reject (task, GCAL_CONFERENCE_ERROR_CONFLICT, "The original calendar event could not be identified");
           return;
@@ -881,6 +892,12 @@ start (GcalConferenceCalendarService *self, GcalConferenceConnection *connection
       reject_payload (task, error);
       return task;
     }
+  if (!valid_path_segment (calendar))
+    {
+      g_free (calendar);
+      reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "The selected calendar cannot be mapped safely to the calendar API");
+      return task;
+    }
   Call *c = g_new0 (Call, 1);
   c->calendar = calendar;
   c->account = g_strdup (account);
@@ -944,16 +961,21 @@ without_member (GBytes *bytes, const char *member)
 {
   g_autoptr (JsonParser) parser = json_parser_new ();
   JsonObject *o = parse_bytes (bytes, parser);
+  if (!o)
+    return NULL;
   json_object_remove_member (o, member);
   g_autofree char *json = json_to_string (json_parser_get_root (parser), FALSE);
   return g_bytes_new (json, strlen (json));
 }
-static void
+static gboolean
 omit_member (GBytes **bytes, const char *member)
 {
   GBytes *replacement = without_member (*bytes, member);
+  if (!replacement)
+    return FALSE;
   g_bytes_unref (*bytes);
   *bytes = replacement;
+  return TRUE;
 }
 static gboolean
 same_attendees (ECalComponent *before, ECalComponent *desired)
@@ -1064,36 +1086,60 @@ gcal_conference_calendar_service_save_async (GcalConferenceCalendarService *self
   else if (g_str_equal (self->provider, "meet"))
     {
       g_autoptr (JsonParser) parser = json_parser_new ();
-      c->event_id = g_strdup (string (parse_bytes (c->payload, parser), "id"));
+      JsonObject *payload = parse_bytes (c->payload, parser);
+      if (!payload)
+        {
+          reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+          return;
+        }
+      c->event_id = g_strdup (string (payload, "id"));
     }
-  if (unchanged_attendees)
+  if (unchanged_attendees &&
+      (!omit_member (&c->payload, "attendees") || !omit_member (&c->before, "attendees")))
     {
-      omit_member (&c->payload, "attendees");
-      omit_member (&c->before, "attendees");
+      reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+      return;
     }
-  if (before && unchanged_description && g_str_equal (self->provider, "meet"))
+  if (before && unchanged_description && g_str_equal (self->provider, "meet") &&
+      (!omit_member (&c->payload, "description") || !omit_member (&c->before, "description")))
     {
-      omit_member (&c->payload, "description");
-      omit_member (&c->before, "description");
+      reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+      return;
     }
   if (before)
     {
       g_autoptr (JsonParser) original_parser = json_parser_new (), edited_parser = json_parser_new ();
       JsonObject *original = parse_bytes (c->before, original_parser), *edited = parse_bytes (c->payload, edited_parser);
+      if (!original || !edited)
+        {
+          reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+          return;
+        }
       JsonNode *old_rules = json_object_get_member (original, "recurrence"), *new_rules = json_object_get_member (edited, "recurrence");
       if (old_rules && new_rules && json_node_equal (old_rules, new_rules))
         {
           /* Preserve server-normalized exceptions during unrelated edits.
            * scope_matches still verifies a master, never an instance. */
-          omit_member (&c->payload, "recurrence");
-          omit_member (&c->before, "recurrence");
+          if (!omit_member (&c->payload, "recurrence") || !omit_member (&c->before, "recurrence"))
+            {
+              reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+              return;
+            }
         }
       JsonNode *old_people = json_object_get_member (original, "attendees"), *new_people = json_object_get_member (edited, "attendees");
-      if (old_people && new_people && json_node_equal (old_people, new_people))
-        omit_member (&c->payload, "attendees");
+      if (old_people && new_people && json_node_equal (old_people, new_people) &&
+          !omit_member (&c->payload, "attendees"))
+        {
+          reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+          return;
+        }
       JsonNode *old_rsvp = json_object_get_member (original, "responseRequested"), *new_rsvp = json_object_get_member (edited, "responseRequested");
-      if (old_rsvp && new_rsvp && json_node_equal (old_rsvp, new_rsvp))
-        omit_member (&c->payload, "responseRequested");
+      if (old_rsvp && new_rsvp && json_node_equal (old_rsvp, new_rsvp) &&
+          !omit_member (&c->payload, "responseRequested"))
+        {
+          reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+          return;
+        }
       /* An update without reminders keeps the server's (calendar default or
        * none), since no VALARM is no information about them. But when the
        * original had reminders and the edit has none, the user removed the
@@ -1103,6 +1149,11 @@ gcal_conference_calendar_service_save_async (GcalConferenceCalendarService *self
         {
           g_autoptr (JsonParser) parser = json_parser_new ();
           JsonObject *payload = parse_bytes (c->payload, parser);
+          if (!payload)
+            {
+              reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+              return;
+            }
           JsonObject *reminders = json_object_new ();
           json_object_set_boolean_member (reminders, "useDefault", FALSE);
           json_object_set_array_member (reminders, "overrides", json_array_new ());
@@ -1116,6 +1167,11 @@ gcal_conference_calendar_service_save_async (GcalConferenceCalendarService *self
     {
       g_autoptr (JsonParser) parser = json_parser_new ();
       JsonObject *payload = parse_bytes (c->payload, parser);
+      if (!payload)
+        {
+          reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+          return;
+        }
       if (g_str_equal (self->provider, "meet"))
         {
           JsonObject *solution = json_object_new (), *request = json_object_new (), *conference = json_object_new ();
@@ -1136,6 +1192,11 @@ gcal_conference_calendar_service_save_async (GcalConferenceCalendarService *self
     }
   if (c->event_id)
     {
+      if (!valid_path_segment (c->event_id))
+        {
+          reject (task, GCAL_CONFERENCE_ERROR_CONFLICT, "The calendar event identifier is invalid");
+          return;
+        }
       g_autofree char *encoded = g_uri_escape_string (c->event_id, NULL, FALSE);
       c->event_uri = g_strdup_printf ("%s/events/%s", c->base, encoded);
     }
@@ -1157,7 +1218,7 @@ gcal_conference_calendar_service_remove_async (GcalConferenceCalendarService *se
   Call *c = g_task_get_task_data (task);
   if (!c)
     return;
-  if (!resource || !resource->remote_id || !*resource->remote_id)
+  if (!resource || !valid_path_segment (resource->remote_id))
     {
       reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "The original remote event is required for deletion");
       return;
@@ -1194,8 +1255,8 @@ target_occurrence (GTask *task, const GcalConferenceResource *series, const char
       reject (task, GCAL_CONFERENCE_ERROR_CONFLICT, "The occurrence could not be identified without its time zone");
       return FALSE;
     }
-  if (!g_str_equal (self->provider, "meet") || !series || !series->remote_id || !*series->remote_id ||
-      !(length == 8 || (length == 16 && occurrence[15] == 'Z')))
+  if (!g_str_equal (self->provider, "meet") || !series || !valid_path_segment (series->remote_id) ||
+      !(length == 8 || (length == 16 && occurrence[15] == 'Z')) || !valid_path_segment (occurrence))
     {
       reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "The series' remote event and the occurrence in UTC are required");
       return FALSE;
@@ -1203,6 +1264,11 @@ target_occurrence (GTask *task, const GcalConferenceResource *series, const char
   c->series_id = g_strdup (series->remote_id);
   c->occurrence = g_strdup (occurrence);
   c->event_id = g_strdup_printf ("%s_%s", series->remote_id, occurrence);
+  if (!valid_path_segment (c->event_id))
+    {
+      reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "The series' remote event and the occurrence in UTC are required");
+      return FALSE;
+    }
   g_autofree char *encoded = g_uri_escape_string (c->event_id, NULL, FALSE);
   c->event_uri = g_strdup_printf ("%s/events/%s", c->base, encoded);
   return TRUE;
@@ -1276,7 +1342,11 @@ gcal_conference_calendar_service_update_occurrence_async (GcalConferenceCalendar
       return;
     }
   /* An occurrence has no rule of its own to clear. */
-  omit_member (&c->payload, "recurrence");
+  if (!omit_member (&c->payload, "recurrence"))
+    {
+      reject (task, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "This event cannot be prepared for the calendar API");
+      return;
+    }
   c->amending = TRUE;
   c->uid = g_strdup (uid);
   read_owned_calendar (task);

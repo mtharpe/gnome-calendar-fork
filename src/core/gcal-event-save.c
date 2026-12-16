@@ -537,15 +537,23 @@ on_calendar_saved (GObject *source, GAsyncResult *result, gpointer data)
   GError *error = NULL;
   g_autoptr (GcalCalendarWriteResult) receipt = gcal_calendar_write_backend_run_finish (GCAL_CALENDAR_WRITE_BACKEND (source), result, &error);
   if (error) { return_error (task, not_sent (g_task_get_source_object (task), error)); return; }
+  if (!receipt || receipt->outcome != GCAL_CALENDAR_WRITE_CONFIRMED)
+    {
+      GError *diagnostic = receipt && receipt->diagnostic
+        ? g_error_copy (receipt->diagnostic)
+        : g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "The calendar write was not confirmed");
+      return_error (task, not_sent (g_task_get_source_object (task), diagnostic));
+      return;
+    }
   /* Without the conference journal nothing can pause and retry it (#19):
    * the user is told instead (#47, gcal_event_save_left_future_in_utc). */
-  if (receipt && receipt->future_zone_pending && receipt->outcome == GCAL_CALENDAR_WRITE_CONFIRMED)
+  if (receipt->future_zone_pending)
     {
       GcalEventSave *self = g_task_get_source_object (task);
       self->future_left_in_utc = TRUE;
       g_message ("The series was split, but its future meetings stay in UTC: %s", receipt->future_zone_pending->message);
     }
-  saved (task, NULL, receipt && receipt->outcome == GCAL_CALENDAR_WRITE_CONFIRMED);
+  saved (task, NULL, TRUE);
 }
 
 static void
@@ -623,6 +631,73 @@ is_first_instance (GSList *components, ECalComponent *occurrence, ECalClient *cl
   return first;
 }
 
+static ICalTimezone *
+resolve_recurid_zone (ECalComponentDateTime *dt,
+                      ICalTime              *val,
+                      ECalClient            *client,
+                      ICalTimezone          *default_zone)
+{
+  const char *tzid;
+  ICalTimezone *zone = NULL;
+
+  if (i_cal_time_is_utc (val))
+    return i_cal_timezone_get_utc_timezone ();
+
+  tzid = e_cal_component_datetime_get_tzid (dt);
+  if (tzid && *tzid)
+    {
+      if (g_strcmp0 (tzid, "UTC") == 0)
+        return i_cal_timezone_get_utc_timezone ();
+      zone = i_cal_timezone_get_builtin_timezone (tzid);
+      if (!zone)
+        zone = i_cal_timezone_get_builtin_timezone_from_tzid (tzid);
+      if (!zone && client)
+        zone = e_cal_client_tzlookup_cb (tzid, client, NULL, NULL);
+    }
+  if (!zone)
+    zone = i_cal_time_get_timezone (val);
+  return zone ?: default_zone;
+}
+
+static gboolean
+same_recurrence_id (ECalComponent *a,
+                    ECalComponent *b,
+                    ECalClient    *client)
+{
+  ECalComponentRange *ra = e_cal_component_get_recurid (a);
+  ECalComponentRange *rb = e_cal_component_get_recurid (b);
+  ECalComponentDateTime *da = ra ? e_cal_component_range_get_datetime (ra) : NULL;
+  ECalComponentDateTime *db = rb ? e_cal_component_range_get_datetime (rb) : NULL;
+  ICalTime *va = da ? e_cal_component_datetime_get_value (da) : NULL;
+  ICalTime *vb = db ? e_cal_component_datetime_get_value (db) : NULL;
+  gboolean same = FALSE;
+
+  if (va && vb && !i_cal_time_is_null_time (va) && !i_cal_time_is_null_time (vb) &&
+      !!i_cal_time_is_date (va) == !!i_cal_time_is_date (vb))
+    {
+      if (i_cal_time_is_date (va))
+        {
+          same = i_cal_time_compare_date_only (va, vb) == 0;
+        }
+      else
+        {
+          ICalTimezone *default_zone = client ? e_cal_client_get_default_timezone (client) : NULL;
+          ICalTimezone *za;
+          ICalTimezone *zb;
+
+          if (!default_zone)
+            default_zone = i_cal_timezone_get_utc_timezone ();
+          za = resolve_recurid_zone (da, va, client, default_zone);
+          zb = resolve_recurid_zone (db, vb, client, default_zone);
+          same = i_cal_time_as_timet_with_zone (va, za) == i_cal_time_as_timet_with_zone (vb, zb);
+        }
+    }
+
+  g_clear_pointer (&ra, e_cal_component_range_free);
+  g_clear_pointer (&rb, e_cal_component_range_free);
+  return same;
+}
+
 static void
 on_series_loaded (GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -636,7 +711,8 @@ on_series_loaded (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr (GcalConferenceSeriesSplit) plan = NULL;
   GSList *components = gcal_calendar_write_backend_lookup_series_finish (GCAL_CALENDAR_WRITE_BACKEND (source), result, &error);
   if (return_if_cancelled (task)) goto out_unref;
-  if (g_error_matches (error, E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_OBJECT_NOT_FOUND))
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND) &&
+      gcal_calendar_write_backend_absence_is_authoritative (gcal_event_get_calendar (self->original)))
     {
       return_error (task, g_error_new_literal (GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT,
         "The repeating event was deleted elsewhere"));
@@ -729,14 +805,13 @@ on_series_loaded (GObject *source, GAsyncResult *result, gpointer data)
        * edits only the master, which would leave them stale and, after a day
        * shift, orphaned. The first occurrence itself may be a stored override;
        * any other stored instance makes this unsafe. */
-      g_autofree char *selected_rid = e_cal_component_get_recurid_as_string (gcal_event_get_component (self->original));
+      ECalComponent *selected_component = gcal_event_get_component (self->original);
       for (GSList *item = components; item; item = item->next)
         {
           if (!e_cal_component_is_instance (item->data))
             continue;
 
-          g_autofree char *rid = e_cal_component_get_recurid_as_string (item->data);
-          if (g_strcmp0 (rid, selected_rid) == 0)
+          if (same_recurrence_id (item->data, selected_component, client))
             continue;
 
           g_object_unref (master);

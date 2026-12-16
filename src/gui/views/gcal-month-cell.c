@@ -50,6 +50,7 @@ struct _GcalMonthCell
 
   gboolean            different_month;
   gboolean            selected;
+  gboolean            weather_service_held;
 
   GcalWeatherInfo    *weather_info;
 
@@ -269,10 +270,15 @@ static void
 gcal_month_cell_dispose (GObject *object)
 {
   GcalMonthCell *self = (GcalMonthCell *)object;
-  GcalContext *context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
 
-  GcalWeatherService *weather_service = gcal_context_get_weather_service (context);
-  gcal_weather_service_release (weather_service);
+  if (self->weather_service_held)
+    {
+      GcalContext *context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
+      GcalWeatherService *weather_service = gcal_context_get_weather_service (context);
+
+      gcal_weather_service_release (weather_service);
+      self->weather_service_held = FALSE;
+    }
 
   gcal_clear_date_time (&self->date);
   g_clear_pointer (&self->breakpoint_bin, gtk_widget_unparent);
@@ -344,6 +350,7 @@ gcal_month_cell_init (GcalMonthCell *self)
 
   GcalWeatherService *weather_service = gcal_context_get_weather_service (context);
   gcal_weather_service_hold (weather_service);
+  self->weather_service_held = TRUE;
 
   gtk_widget_set_child_visible (self->overflow_button, FALSE);
 }

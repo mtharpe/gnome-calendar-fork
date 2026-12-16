@@ -62,6 +62,9 @@ void                 gcal_event_widget_show_preview              (GcalEventWidge
                                                                   GcalEventPreviewCallback  callback,
                                                                   gpointer                  user_data);
 
+gchar*               gcal_event_widget_dup_tooltip_markup        (GcalEventWidget          *self,
+                                                                  GcalTimeFormat            time_format);
+
 /* Utilities */
 
 GtkWidget*           gcal_event_widget_clone                     (GcalEventWidget    *widget);

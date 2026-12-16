@@ -574,9 +574,6 @@ prepare_layout_blocks (GcalMonthViewRow *self,
 
       event = g_list_model_get_item (self->events, i);
 
-      if (!event)
-        continue;
-
       if (!gcal_event_overlaps (event, self->range))
         continue;
 
@@ -605,44 +602,49 @@ prepare_layout_blocks (GcalMonthViewRow *self,
     }
 
   /* Figure out which blocks will be visible */
-  for (guint cell = 0; cell < GCAL_N_WEEKDAYS; cell++)
-    {
-      for (guint block_index = 0;
-           block_index < blocks_per_day[cell]->len;
-           block_index++)
-        {
-          GcalEventBlock *block = g_ptr_array_index (blocks_per_day[cell], block_index);
+  {
+    guint n_visible_blocks[GCAL_N_WEEKDAYS] = { 0, };
 
-          if (block->cell != cell)
-            continue;
+    for (guint cell = 0; cell < GCAL_N_WEEKDAYS; cell++)
+      {
+        for (guint block_index = 0;
+             block_index < blocks_per_day[cell]->len;
+             block_index++)
+          {
+            GcalEventBlock *block = g_ptr_array_index (blocks_per_day[cell], block_index);
 
-          /* Will this block be visible in all cells it spans? */
-          for (guint block_cell = cell; block_cell < cell + block->length; block_cell++)
-            {
-              gint available_height;
+            if (block->cell != cell)
+              continue;
 
-              if (cell_will_overflow[block_cell])
-                available_height = content_height[block_cell] - block_cell * EVENT_VERTICAL_GAP;
-              else
-                available_height = combined_height[block_cell];
+            /* Will this block be visible in all cells it spans? */
+            for (guint block_cell = cell; block_cell < cell + block->length; block_cell++)
+              {
+                gint available_height;
 
-              block->visible &= available_height > block->height;
-            }
+                if (cell_will_overflow[block_cell])
+                  available_height = content_height[block_cell] - n_visible_blocks[block_cell] * EVENT_VERTICAL_GAP;
+                else
+                  available_height = combined_height[block_cell];
 
-          for (guint block_cell = cell; block_cell < cell + block->length; block_cell++)
-            {
-              if (block->visible)
-                {
-                  content_height[block_cell] -= block->height;
-                  combined_height[block_cell] -= block->height;
-                }
-              else
-                {
-                  overflows[block_cell]++;
-                }
-            }
-        }
-    }
+                block->visible &= available_height > block->height;
+              }
+
+            for (guint block_cell = cell; block_cell < cell + block->length; block_cell++)
+              {
+                if (block->visible)
+                  {
+                    content_height[block_cell] -= block->height;
+                    combined_height[block_cell] -= block->height;
+                    n_visible_blocks[block_cell]++;
+                  }
+                else
+                  {
+                    overflows[block_cell]++;
+                  }
+              }
+          }
+      }
+  }
 
   for (guint i = 0; i < GCAL_N_WEEKDAYS; i++)
     g_clear_pointer (&blocks_per_day[i], g_ptr_array_unref);
@@ -758,9 +760,6 @@ recalculate_layout_blocks (GcalMonthViewRow *self)
       gint last_cell;
 
       event = g_list_model_get_item (self->events, i);
-
-      if (!event)
-        continue;
 
       if (!gcal_event_overlaps (event, self->range))
         continue;
@@ -1142,9 +1141,6 @@ gcal_month_view_row_size_allocate (GtkWidget *widget,
 
           event = g_list_model_get_item (self->events, i);
 
-          if (!event)
-            continue;
-
           if (!gcal_event_overlaps (event, self->range))
             continue;
 
@@ -1429,10 +1425,12 @@ gcal_month_view_row_get_cell_at_x (GcalMonthViewRow *self,
   g_assert (GCAL_IS_MONTH_VIEW_ROW (self));
 
   width = gtk_widget_get_width (GTK_WIDGET (self));
-  if (x < 0.0 || x > width)
+  if (width <= 0 || x < 0.0 || x >= width)
     return NULL;
 
-  column = floor ((float) GCAL_N_WEEKDAYS * x / (gdouble) width);
+  column = CLAMP ((gint) floor ((float) GCAL_N_WEEKDAYS * x / (gdouble) width),
+                  0,
+                  GCAL_N_WEEKDAYS - 1);
 
   if (gtk_widget_get_direction (GTK_WIDGET (self)) != GTK_TEXT_DIR_RTL)
     return self->day_cells[column];

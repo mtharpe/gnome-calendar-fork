@@ -3,7 +3,7 @@
 #include <json-glib/json-glib.h>
 
 #define UUID "887a2fba-60a5-4f88-91ce-c1a113f2732b"
-typedef struct { GcalConferenceHttp parent; guint writes; gboolean changed; } TestHttp;
+typedef struct { GcalConferenceHttp parent; guint writes; gboolean changed; gboolean fail_transport; } TestHttp;
 typedef GcalConferenceHttpClass TestHttpClass;
 G_DEFINE_TYPE (TestHttp, test_http, GCAL_TYPE_CONFERENCE_HTTP)
 static void
@@ -12,6 +12,11 @@ send_http (GcalConferenceHttp *http, GcalConferenceHttpRequest *request, GCancel
   TestHttp *self = (TestHttp *) http;
   g_autoptr (GTask) task = g_task_new (http, cancel, cb, data);
   g_task_set_source_tag (task, gcal_conference_http_send_async);
+  if (self->fail_transport)
+    {
+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED, "Transport failure");
+      return;
+    }
   g_assert_cmpstr (gcal_conference_http_request_get_bearer (request), ==, "fixture-secret");
   const char *uri = gcal_conference_http_request_get_uri (request);
   const char *json = "{}";
@@ -68,6 +73,9 @@ setup (Fixture *f, gconstpointer data)
   g_assert_nonnull (f->bus);
   g_autoptr (GVariant) reply = g_dbus_connection_call_sync (f->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", g_variant_new ("(su)", "org.gnome.OnlineAccounts", 0), G_VARIANT_TYPE ("(u)"), 0, -1, NULL, NULL);
   g_assert_nonnull (reply);
+  guint32 name_reply = 0;
+  g_variant_get (reply, "(u)", &name_reply);
+  g_assert_true (name_reply == 1 || name_reply == 4);
   const char *xml = "<node><interface name='org.freedesktop.DBus.ObjectManager'><method name='GetManagedObjects'><arg direction='out' type='a{oa{sa{sv}}}'/></method></interface><interface name='org.gnome.OnlineAccounts.OAuth2Based'><method name='GetAccessToken'><arg direction='out' type='s'/><arg direction='out' type='i'/></method></interface></node>";
   g_autoptr (GDBusNodeInfo) info = g_dbus_node_info_new_for_xml (xml, NULL);
   static const GDBusInterfaceVTable vtable = { .method_call = method };
@@ -137,6 +145,45 @@ reject_unavailable (Fixture *f, gconstpointer data)
   g_assert_nonnull (error);
   g_assert_cmpuint (f->tokens, ==, 0);
 }
+static void
+reject_path_traversal_and_errors (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceConnection) connection = connect_account (f, "meet", "goa:123", &error);
+  g_assert_no_error (error);
+  const char *bad_uris[] = {
+    "https://www.googleapis.com/calendar/v3/calendars/../oauth2/userinfo",
+    "https://www.googleapis.com/calendar/v3/calendars/./events",
+    "https://www.googleapis.com/calendar/v3/calendars/cal/..",
+    "https://www.googleapis.com/calendar/v3/calendars/cal/.",
+    "https://www.googleapis.com/calendar/v3/calendars//events",
+    "https://www.googleapis.com/calendar/v3/calendars/a%2Fb/events",
+    "https://www.googleapis.com/calendar/v3/calendars/%2e%2e/events",
+    "https://www.googleapis.com/calendar/v3/calendars/a%5Cb/events",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (bad_uris); i++)
+    {
+      g_autoptr (GcalConferenceHttpRequest) req = gcal_conference_http_request_new ("GET", bad_uris[i], NULL, NULL, NULL, NULL);
+      g_assert_nonnull (req);
+      GAsyncResult *pending = NULL;
+      gcal_conference_workstation_send_async (f->auth, connection, "goa:123", req, NULL, done, &pending);
+      g_autoptr (GAsyncResult) res = wait_result (&pending);
+      g_assert_null (gcal_conference_workstation_send_finish (f->auth, res, &error));
+      g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_INELIGIBLE);
+      g_clear_error (&error);
+    }
+  g_autoptr (GCancellable) cancel = g_cancellable_new ();
+  g_cancellable_cancel (cancel);
+  GAsyncResult *pending = NULL;
+  gcal_conference_workstation_connect_async (f->auth, "meet", "goa:123", UUID, NULL, cancel, done, &pending);
+  g_autoptr (GAsyncResult) res = wait_result (&pending);
+  g_assert_null (gcal_conference_workstation_connect_finish (f->auth, res, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error (&error);
+  f->http->fail_transport = TRUE;
+  g_assert_null (connect_account (f, "meet", "goa:123", &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE);
+}
 int main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
@@ -145,5 +192,6 @@ int main (int argc, char **argv)
   g_test_add ("/workstation/calendar-disabled", Fixture, GINT_TO_POINTER (0), setup, reject_unavailable, teardown);
   g_test_add ("/workstation/wrong-provider", Fixture, GINT_TO_POINTER (1), setup, reject_unavailable, teardown);
   g_test_add ("/workstation/wrong-account", Fixture, GINT_TO_POINTER (2), setup, reject_unavailable, teardown);
+  g_test_add ("/workstation/path-traversal-cancel-transport", Fixture, NULL, setup, reject_path_traversal_and_errors, teardown);
   return g_test_run ();
 }

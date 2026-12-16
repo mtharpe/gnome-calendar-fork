@@ -61,6 +61,38 @@ popover.event-popover .reply-group:focus-visible {
   border-radius: 6px;
 }
 
+/* Invitation Inbox */
+.inbox-badge {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  border-radius: 9999px;
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0 5px;
+  font-size: 0.75rem;
+}
+
+popover.inbox-popover > contents {
+  padding: 0;
+}
+
+.inbox-list {
+  background-color: transparent;
+}
+
+.inbox-list > row {
+  border-bottom: 1px solid var(--border-color);
+}
+
+.inbox-list > row:last-child {
+  border-bottom: none;
+}
+
+.inbox-event-button {
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+
 /* calendar popover */
 .calendar-list {
   background-color: transparent;
@@ -397,7 +429,7 @@ calendar-view.month-view {
   }
 }
 
-calendar-view.month-view > box.month-header {
+calendar-view.month-view box.month-header {
   padding-bottom: 6px;
   box-shadow:
     0 1px var(--raised-shade-color, var(--raised-shade-color-base)),
@@ -545,4 +577,9 @@ syncindicator {
    border-radius: 12px;
    background-color: color-mix(in srgb, currentColor 10%, transparent);
    padding: 6px 9px;
+}
+
+/* Notes row */
+row textview {
+  background: none;
 }

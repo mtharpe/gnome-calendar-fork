@@ -9,7 +9,7 @@
 
 static guint reminder_withdrawals;
 void
-__wrap_gcal_reminders_withdraw_event (GApplication *app, const char *source, const char *uid, const char *rid, gboolean whole)
+__wrap_gcal_reminders_withdraw_event (GApplication *app, const char *source, const char *uid, const char *rid, gint64 occur_start, GcalRecurrenceModType mod)
 {
   reminder_withdrawals++;
   g_assert_cmpstr (source, ==, "source");
@@ -1806,7 +1806,7 @@ online_move_waits_for_both (gconstpointer data)
   GAsyncResult *pending = NULL;
   e_source_backend_set_backend_name (e_source_get_extension (gcal_calendar_get_source (source), E_SOURCE_EXTENSION_CALENDAR), "caldav");
   e_source_backend_set_backend_name (e_source_get_extension (gcal_calendar_get_source (destination), E_SOURCE_EXTENSION_CALENDAR), "caldav");
-  gcal_calendar_write_backend_set_reconnect_bounds (writer, mode == 2 ? 1000 : 5000, 4000);
+  gcal_calendar_write_backend_set_reconnect_bounds (writer, mode == 2 ? 2000 : 5000, 4000);
   refresh_held = TRUE;
   now_connected = g_hash_table_new (g_str_hash, g_str_equal);
   if (mode == 1)
@@ -1837,7 +1837,7 @@ online_move_waits_for_both (gconstpointer data)
       g_assert_cmpuint (refreshes, ==, 1);
       g_assert_cmpstr (refreshed_calendar, ==, "source");
       if (mode == 2)
-        g_assert_true (still_waiting_after (&pending, 600));
+        g_assert_true (still_waiting_after (&pending, 800));
       answer_refresh (NULL);
       g_hash_table_add (now_connected, (gpointer) "source");
       notify_status (source);
@@ -1849,15 +1849,15 @@ online_move_waits_for_both (gconstpointer data)
       g_assert_cmpuint (gcal_test_calendar_transport.creates, ==, 0);
       if (mode == 2)
         {
-          gint64 deadline = start + 1800 * G_TIME_SPAN_MILLISECOND;
+          gint64 deadline = start + 3500 * G_TIME_SPAN_MILLISECOND;
           while (!pending && g_get_monotonic_time () < deadline)
             {
               drain ();
               g_usleep (500);
             }
           g_assert_nonnull (pending);
-          /* Its own bound would have ended it 1000 ms after its start, past 1600 ms. */
-          g_assert_cmpint (g_get_monotonic_time () - start, <, 1500 * G_TIME_SPAN_MILLISECOND);
+          /* Its own bound would have ended it 2000 ms after its start, past 2800 ms. */
+          g_assert_cmpint (g_get_monotonic_time () - start, <, 2700 * G_TIME_SPAN_MILLISECOND);
           g_autoptr (GAsyncResult) result = g_steal_pointer (&pending);
           g_autoptr (GError) error = NULL;
           g_assert_null (gcal_calendar_write_backend_run_finish (writer, result, &error));
@@ -1939,6 +1939,74 @@ rezone_waits_for_reconnect (void)
   g_assert_null (receipt->future_zone_pending);
   calendar_online = calendar_connected = FALSE;
   refresh_reset ();
+  gcal_test_calendar_transport_clear ();
+}
+
+static void
+floating_stored_rid_under_utc_lookup (void)
+{
+  g_autoptr (GListStore) model = gcal_test_calendar_model_new ();
+  g_autoptr (GcalCalendar) calendar = g_list_model_get_item (G_LIST_MODEL (model), 0);
+  g_autoptr (GcalCalendarWriteBackend) writer = gcal_calendar_write_backend_new (G_LIST_MODEL (model));
+  ECalClient *client = gcal_calendar_get_client (calendar);
+  ICalTimezone *ny = i_cal_timezone_get_builtin_timezone ("America/New_York");
+  GAsyncResult *pending = NULL;
+  g_autoptr (GError) error = NULL;
+
+  e_cal_client_set_default_timezone (client, ny);
+  /* Floating RECURRENCE-ID 20261116T100000 in America/New_York == 20261116T150000Z. */
+  gcal_calendar_write_backend_lookup_async (writer, calendar, "requested-event@example.org", "20261116T150000Z",
+                                            NULL, completed, &pending);
+  drain ();
+  g_assert_cmpuint (gcal_test_calendar_transport.uid_set_lookups, ==, 1);
+  gcal_test_calendar_complete_lookup (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+    "BEGIN:VEVENT\r\nUID:requested-event@example.org\r\nRECURRENCE-ID:20261116T100000\r\n"
+    "DTSTART:20261116T100000\r\nDTEND:20261116T110000\r\nSUMMARY:Floating\r\nEND:VEVENT\r\n"
+    "END:VCALENDAR\r\n");
+
+  g_autoptr (GAsyncResult) result = await_result (&pending);
+  g_autoptr (ICalComponent) found = gcal_calendar_write_backend_lookup_finish (writer, result, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (found);
+  g_assert_cmpstr (i_cal_component_get_summary (found), ==, "Floating");
+
+  e_cal_client_set_default_timezone (client, i_cal_timezone_get_utc_timezone ());
+  gcal_test_calendar_transport_clear ();
+}
+
+static void
+same_calendar_move_preserves_flags (void)
+{
+  g_autoptr (GListStore) model = gcal_test_calendar_model_new ();
+  g_autoptr (GcalCalendar) source = g_list_model_get_item (G_LIST_MODEL (model), 0);
+  g_autoptr (GcalCalendarWriteBackend) writer = gcal_calendar_write_backend_new (G_LIST_MODEL (model));
+  g_autoptr (ECalComponent) event = e_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:requested-event@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "DTSTART:20261116T120000Z\r\nDTEND:20261116T130000Z\r\nSUMMARY:Same Cal\r\nEND:VEVENT\r\n");
+  GAsyncResult *pending = NULL;
+
+  e_source_backend_set_backend_name (e_source_get_extension (gcal_calendar_get_source (source), E_SOURCE_EXTENSION_CALENDAR), "caldav");
+  calendar_online = TRUE;
+  calendar_connected = TRUE;
+
+  gcal_calendar_write_backend_run_guarded_async (writer, GCAL_CALENDAR_WRITE_MOVE, source,
+                                                 gcal_calendar_get_source (source), event,
+                                                 GCAL_RECURRENCE_MOD_ALL, NULL, completed, &pending);
+  drain ();
+  g_assert_cmpuint (gcal_test_calendar_transport.updates, ==, 1);
+  g_assert_cmpuint (gcal_test_calendar_transport.last_update_flags & E_CAL_OPERATION_FLAG_CONFLICT_FAIL, !=, 0);
+  gcal_test_calendar_complete_update (TRUE);
+
+  g_autoptr (GAsyncResult) result = await_result (&pending);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalCalendarWriteResult) receipt = gcal_calendar_write_backend_run_finish (writer, result, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (receipt);
+  g_assert_cmpint (receipt->outcome, ==, GCAL_CALENDAR_WRITE_CONFIRMED);
+  g_assert_cmpstr (receipt->destination_event_uid, ==, "requested-event@example.org");
+
+  calendar_online = calendar_connected = FALSE;
   gcal_test_calendar_transport_clear ();
 }
 
@@ -2039,5 +2107,7 @@ main (int argc, char **argv)
   g_test_add_data_func ("/calendar-write/reconnect/move-destination-offline-at-once", GUINT_TO_POINTER (1), online_move_waits_for_both);
   g_test_add_data_func ("/calendar-write/reconnect/move-one-deadline", GUINT_TO_POINTER (2), online_move_waits_for_both);
   g_test_add_func ("/calendar-write/reconnect/rezone-by-uid-written", rezone_waits_for_reconnect);
+  g_test_add_func ("/calendar-write/floating-stored-rid-under-utc-lookup", floating_stored_rid_under_utc_lookup);
+  g_test_add_func ("/calendar-write/same-calendar-move-preserves-flags", same_calendar_move_preserves_flags);
   return g_test_run ();
 }

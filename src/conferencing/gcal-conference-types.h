@@ -20,6 +20,14 @@ typedef enum
 #define GCAL_CONFERENCE_ERROR (gcal_conference_error_quark ())
 GQuark gcal_conference_error_quark (void);
 
+/* Fails with GCAL_CONFERENCE_ERROR_STORAGE unless @physical_dir (a resolved,
+ * symlink-free path) is a directory owned by this user that neither group nor
+ * other can write, so nobody else can replace what the conference store or a
+ * browser profile keeps below it. Kept here (gio only) so the store compiles
+ * without the desktop libraries. */
+gboolean gcal_conference_check_private_parent (const char  *physical_dir,
+                                               GError     **error);
+
 /* Which check a provider's confirmed refusal came from, when the adapter can
  * name it (#59). Diagnostics only: success, retry, cleanup and ownership follow
  * the GcalConferenceError reason alone, never this code. Journaled as a number

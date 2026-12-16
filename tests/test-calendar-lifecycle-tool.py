@@ -1,19 +1,37 @@
 #!/usr/bin/env python3
 """Offline safety and serialization checks for the compiled invitation harness."""
+import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def resolve_build_dir(cli_build_dir=None):
+    if cli_build_dir:
+        return Path(cli_build_dir)
+    if os.environ.get('CALENDAR_BUILD_DIR'):
+        return Path(os.environ['CALENDAR_BUILD_DIR'])
+    if os.environ.get('G_TEST_BUILDDIR'):
+        test_build = Path(os.environ['G_TEST_BUILDDIR'])
+        if (test_build / 'tools').is_dir():
+            return test_build
+        return test_build.parent
+    return ROOT / 'build'
+
+
+BUILD_DIR = resolve_build_dir()
+
+
 class CalendarLifecycleToolTests(unittest.TestCase):
     def run_tool(self, *args):
         return subprocess.run(
-            [str(ROOT / 'build/tools/verify-calendar-lifecycle'), *map(str, args)],
+            [str(BUILD_DIR / 'tools/verify-calendar-lifecycle'), *map(str, args)],
             text=True, capture_output=True, timeout=10,
             env={**{k: v for k, v in os.environ.items() if not k.startswith('CALENDAR_INVITATION_')},
                  'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent-invitation-test'})
@@ -93,4 +111,9 @@ class CalendarLifecycleToolTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--build-dir', default=None)
+    known, remaining = parser.parse_known_args()
+    if known.build_dir:
+        BUILD_DIR = resolve_build_dir(known.build_dir)
+    unittest.main(argv=[sys.argv[0], *remaining])

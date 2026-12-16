@@ -101,7 +101,11 @@ static void
 set_show_weekdate_from_variant (GcalDateChooserRow *self,
                                 GVariant           *variant)
 {
-  g_assert (g_variant_type_equal (g_variant_get_type (variant), "b"));
+  if (!variant || !g_variant_is_of_type (variant, G_VARIANT_TYPE_BOOLEAN))
+    {
+      g_warning ("Unexpected settings portal value for show-weekdate");
+      return;
+    }
 
   gcal_date_chooser_set_show_week_numbers (GCAL_DATE_CHOOSER (self->date_chooser),
                                            g_variant_get_boolean (variant));
@@ -115,21 +119,44 @@ read_show_weekdate (GcalDateChooserRow *self)
   g_autoptr (GVariant) ret = NULL;
   g_autoptr (GError) error = NULL;
 
+  if (!self->settings_portal)
+    return FALSE;
+
+  g_autofree gchar *name_owner = g_dbus_proxy_get_name_owner (self->settings_portal);
+  if (!name_owner)
+    return FALSE;
+
   ret = g_dbus_proxy_call_sync (self->settings_portal,
                                 "Read",
                                 g_variant_new ("(ss)", "org.gnome.desktop.calendar", "show-weekdate"),
                                 G_DBUS_CALL_FLAGS_NONE,
-                                G_MAXINT,
+                                1000,
                                 NULL,
                                 &error);
 
-  if (error)
-    return FALSE;
+  if (error || !ret)
+    {
+      if (error)
+        g_debug ("Failed to read show-weekdate from settings portal: %s", error->message);
+      return FALSE;
+    }
+
+  if (!g_variant_is_of_type (ret, G_VARIANT_TYPE ("(v)")))
+    {
+      g_warning ("Unexpected settings portal reply type: %s", g_variant_get_type_string (ret));
+      return FALSE;
+    }
 
   g_variant_get (ret, "(v)", &child);
-  g_variant_get (child, "v", &other_child);
-
-  set_show_weekdate_from_variant (self, other_child);
+  if (child && g_variant_is_of_type (child, G_VARIANT_TYPE_VARIANT))
+    {
+      g_variant_get (child, "v", &other_child);
+      set_show_weekdate_from_variant (self, other_child);
+    }
+  else
+    {
+      set_show_weekdate_from_variant (self, child);
+    }
 
   return TRUE;
 }
@@ -155,8 +182,7 @@ on_date_entry_activated_cb (GcalDateChooserRow *self)
 }
 
 static void
-on_date_selected_changed_cb (GcalDateChooser    *selector,
-                             GcalDateChooserRow *self)
+active_date_changed_cb (GcalDateChooserRow *self)
 {
   gtk_widget_remove_css_class (GTK_WIDGET (self), "error");
   update_entry (self);
@@ -182,7 +208,9 @@ on_portal_proxy_signal_cb (GDBusProxy         *proxy,
   const char *namespace;
   const char *name;
 
-  if (g_strcmp0 (signal_name, "SettingChanged") != 0)
+  if (g_strcmp0 (signal_name, "SettingChanged") != 0 ||
+      !parameters ||
+      !g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(ssv)")))
     return;
 
   g_variant_get (parameters, "(&s&sv)", &namespace, &name, &value);
@@ -276,7 +304,7 @@ gcal_date_chooser_row_class_init (GcalDateChooserRowClass *klass)
 
   gtk_widget_class_bind_template_callback (widget_class, on_contains_focus_changed_cb);
   gtk_widget_class_bind_template_callback (widget_class, on_date_entry_activated_cb);
-  gtk_widget_class_bind_template_callback (widget_class, on_date_selected_changed_cb);
+  gtk_widget_class_bind_template_callback (widget_class, active_date_changed_cb);
   gtk_widget_class_bind_template_callback (widget_class, on_date_popover_shown_cb);
 }
 
@@ -296,8 +324,12 @@ gcal_date_chooser_row_init (GcalDateChooserRow *self)
                                                          NULL,
                                                          &error);
 
-  if (error)
-    g_error ("Failed to load portals: %s. Aborting...", error->message);
+  if (error || !self->settings_portal)
+    {
+      if (error)
+        g_debug ("Failed to load settings portal: %s", error->message);
+      return;
+    }
 
   if (read_show_weekdate (self))
     {
@@ -338,9 +370,9 @@ gcal_date_chooser_row_set_date (GcalDateChooserRow *self,
                                   g_date_time_get_day_of_month (date),
                                   0, 0, 0);
 
-  g_signal_handlers_block_by_func (self->date_chooser, on_date_selected_changed_cb, self);
+  g_signal_handlers_block_by_func (self->date_chooser, active_date_changed_cb, self);
   gcal_view_set_date (GCAL_VIEW (self->date_chooser), date_utc);
-  g_signal_handlers_unblock_by_func (self->date_chooser, on_date_selected_changed_cb, self);
+  g_signal_handlers_unblock_by_func (self->date_chooser, active_date_changed_cb, self);
 
   update_entry (self);
 

@@ -15,8 +15,8 @@ case "${CALENDAR_PROFILE:-development}" in
         identity=${CALENDAR_PROFILE/release/private}
         # The owner's org.gnome.Calendar drop-in is never built by CI, so it can never
         # reach a workflow artifact or a release (#73): build it on the Sprite.
-        if [[ $identity == private && -n ${GITHUB_ACTIONS:-} ]]; then
-            echo 'The private org.gnome.Calendar build is not made on GitHub Actions; use the Sprite.' >&2
+        if [[ $identity == private && ( -n ${GITHUB_ACTIONS:-} || -n ${CIRCLECI:-} ) ]]; then
+            echo 'The private org.gnome.Calendar build is not made in CI; use the Sprite.' >&2
             exit 2
         fi
         # Next to the source manifest so its relative source paths resolve the same way.

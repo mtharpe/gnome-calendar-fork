@@ -260,6 +260,7 @@ gcal_event_update_uid_internal (GcalEvent *self)
   source_id = self->calendar ? gcal_calendar_get_id (self->calendar) : "";
   id = e_cal_component_get_id (self->component);
 
+  g_clear_pointer (&self->uid, g_free);
   if (e_cal_component_id_get_rid (id) != NULL)
     {
       self->uid = g_strdup_printf ("%s:%s:%s",
@@ -1775,7 +1776,12 @@ gcal_event_compare (GcalEvent *event1,
           span1 = g_date_time_difference (event1->dt_start, gcal_event_get_date_end (event1));
           span2 = g_date_time_difference (event2->dt_start, gcal_event_get_date_end (event2));
 
-          return span2 - span1;
+          if (span2 < span1)
+            return -1;
+          else if (span2 > span1)
+            return 1;
+          else
+            return 0;
         }
     }
 }
@@ -1824,9 +1830,9 @@ gcal_event_compare_with_current (GcalEvent *event1,
       else if (diff2 > 0 && diff1 < 0)
         return 1;
       else if (diff1 < 0 && diff2 < 0)
-        return ABS (diff1) - ABS (diff2);
+        return diff1 > diff2 ? -1 : 1;
       else if (diff1 > 0 && diff2 > 0)
-        return diff1 - diff2;
+        return diff1 < diff2 ? -1 : 1;
     }
 
   return 0;
@@ -2185,6 +2191,15 @@ gcal_event_get_organizer (GcalEvent *self)
   return self->organizer;
 }
 
+void
+gcal_event_clear_organizer (GcalEvent *self)
+{
+  g_return_if_fail (GCAL_IS_EVENT (self));
+
+  e_cal_component_set_organizer (self->component, NULL);
+  g_clear_object (&self->organizer);
+}
+
 static char *
 invitation_address (const char *input)
 {
@@ -2356,7 +2371,8 @@ gcal_event_apply_invitee_changes (GcalEvent *master, GcalEvent *before, GcalEven
   for (guint i = 0; i < series->len; i++)
     {
       const char *email = g_ptr_array_index (series, i);
-      if (!invitation_contains (original, email) || invitation_contains (changed, email))
+      if ((!invitation_contains (original, email) || invitation_contains (changed, email)) &&
+          !invitation_contains (result, email))
         g_ptr_array_add (result, g_strdup (email));
     }
   for (guint i = 0; i < changed->len; i++)

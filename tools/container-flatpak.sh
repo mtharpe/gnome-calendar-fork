@@ -1,7 +1,7 @@
 #!/bin/sh
 # Native build tooling and SDK state stay inside this container/workspace.
 set -eu
-# CALENDAR_CI=1 is set only by the GitHub Actions workflows (.github/workflows)
+# CALENDAR_CI=1 is set only by the CircleCI jobs (.circleci/config.yml)
 # and tools/sprite/run.sh, which build in a throwaway runner or the debugging
 # Sprite instead of the development container.
 if [ -z "${CALENDAR_CI:-}" ] && [ ! -e /run/.containerenv ] && [ ! -e /.dockerenv ]; then
@@ -20,7 +20,7 @@ case "$(readlink -f "$binary")" in
 esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 container_state=${CALENDAR_CONTAINER_STATE:-$root/.superpowers/flatpak-state}
-if [ -e "$container_state" ] && { [ -L "$container_state" ] || [ ! -O "$container_state" ]; }; then
+if [ -L "$container_state" ] || { [ -e "$container_state" ] && [ ! -O "$container_state" ]; }; then
     echo 'Container state must be an owned directory, not a symlink.' >&2
     exit 1
 fi
@@ -40,12 +40,13 @@ unset DISPLAY WAYLAND_DISPLAY XAUTHORITY AT_SPI_BUS_ADDRESS SESSION_MANAGER
 if [ "$tool" = flatpak-builder ] && [ -z "${CALENDAR_CI:-}" ]; then exec > "$container_state/builder.log" 2>&1; fi
 needs_namespace=0
 if [ "$tool" = flatpak-builder ] || [ "${1:-}" = run ] || [ "${1:-}" = build ]; then needs_namespace=1; fi
-if [ "$needs_namespace" = 1 ] && [ "${CALENDAR_FLATPAK_RESOLVER_WORKAROUND:-auto}" != 0 ] && [ "$(stat -c %h /etc/resolv.conf)" = 0 ]; then
+if [ "$needs_namespace" = 1 ] && [ "${CALENDAR_FLATPAK_RESOLVER_WORKAROUND:-auto}" != 0 ] && [ -r /etc/resolv.conf ] && [ "$(stat -c %h /etc/resolv.conf 2>/dev/null || echo 1)" = 0 ]; then
+    rm -rf -- "$container_state/etc-overlay"
     mkdir -p "$container_state/etc-original" "$container_state/etc-overlay"
     for entry in /etc/*; do
         name=${entry##*/}
         [ "$name" != resolv.conf ] || continue
-        resolved=$(readlink -f "$entry")
+        resolved=$(readlink -f "$entry") || continue
         case "$resolved" in /etc/*) resolved="$container_state/etc-original/${resolved#/etc/}" ;; esac
         ln -sfn "$resolved" "$container_state/etc-overlay/$name"
     done

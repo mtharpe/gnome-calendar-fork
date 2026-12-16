@@ -18,7 +18,7 @@ template $GcalAttendeeDetailsPage: Adw.NavigationPage {
       }
 
       Adw.PreferencesGroup group_tentative {
-        title: _("Tentative");
+        title: _("Maybe");
         visible: bind template.model-tentative as <Gtk.FilterListModel>.n-items;
       }
 
@@ -33,7 +33,7 @@ template $GcalAttendeeDetailsPage: Adw.NavigationPage {
       }
 
       Adw.PreferencesGroup group_not_responded {
-        title: _("Not responded");
+        title: _("No reply");
         visible: bind template.model-not-responded as <Gtk.FilterListModel>.n-items;
       }
     };

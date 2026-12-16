@@ -53,10 +53,15 @@ __wrap_gcal_context_get_manager (GcalContext *context)
   return test_manager;
 }
 
+static gboolean return_null_parent_source;
+
 ESource *__real_gcal_manager_get_source (GcalManager *manager, const char *uid);
 ESource *
 __wrap_gcal_manager_get_source (GcalManager *manager, const char *uid)
 {
+  if (return_null_parent_source)
+    return NULL;
+
   return e_source_new_with_uid ("account", NULL, NULL);
 }
 
@@ -79,6 +84,7 @@ __wrap_gcal_calendar_set_color (GcalCalendar *calendar, const GdkRGBA *color)
 static gboolean capture_dialog;
 static gboolean dialog_created;
 static GtkFileDialog *captured_dialog;
+static GCancellable *captured_cancellable;
 
 GtkFileDialog *__real_gtk_file_dialog_new (void);
 GtkFileDialog *
@@ -104,7 +110,7 @@ __wrap_gtk_file_dialog_save (GtkFileDialog      *dialog,
                              GAsyncReadyCallback callback,
                              gpointer            user_data)
 {
-  /* No portal in the test bus; the dialog itself is what is under test. */
+  g_set_object (&captured_cancellable, cancellable);
 }
 
 static gboolean
@@ -210,10 +216,79 @@ export_releases_the_file_dialog (void)
   capture_dialog = FALSE;
 
   g_assert_true (dialog_created);
-
-  g_object_unref (page);
   g_assert_null (captured_dialog);
 
+  g_object_unref (page);
+  g_clear_object (&captured_cancellable);
+  g_clear_object (&test_manager);
+}
+
+static void
+local_calendar_without_file_and_null_parent_does_not_crash (void)
+{
+  g_autoptr (ESource) source = e_source_new_with_uid ("local-no-file", NULL, NULL);
+  g_autoptr (GcalCalendar) calendar = NULL;
+  g_autoptr (GError) error = NULL;
+  GtkWidget *page = g_object_ref_sink (g_object_new (GCAL_TYPE_EDIT_CALENDAR_PAGE, NULL));
+  AdwActionRow *url_row;
+
+  e_source_set_parent (source, "missing-parent");
+  e_source_get_extension (source, E_SOURCE_EXTENSION_LOCAL_BACKEND);
+
+  calendar = g_initable_new (GCAL_TYPE_STUB_CALENDAR, NULL, &error, "source", source, NULL);
+  g_assert_no_error (error);
+  g_assert_nonnull (calendar);
+
+  return_null_parent_source = TRUE;
+  gcal_calendar_management_page_activate (GCAL_CALENDAR_MANAGEMENT_PAGE (page), calendar);
+  return_null_parent_source = FALSE;
+
+  url_row = ADW_ACTION_ROW (gtk_widget_get_template_child (page, GCAL_TYPE_EDIT_CALENDAR_PAGE, "calendar_url_row"));
+  g_assert_nonnull (url_row);
+  g_assert_cmpstr (adw_action_row_get_subtitle (url_row), ==, "On This Computer");
+
+  g_object_unref (page);
+  g_clear_object (&test_manager);
+}
+
+static void
+remote_url_escapes_markup_and_dispose_cancels_export (void)
+{
+  g_autoptr (ESource) source = e_source_new_with_uid ("remote-cal", NULL, NULL);
+  g_autoptr (GcalCalendar) calendar = NULL;
+  g_autoptr (GError) error = NULL;
+  ESourceAuthentication *auth;
+  ESourceWebdav *webdav;
+  GtkWidget *page = g_object_ref_sink (g_object_new (GCAL_TYPE_EDIT_CALENDAR_PAGE, NULL));
+  AdwActionRow *url_row;
+  GtkWidget *remove_row;
+  GtkWidget *export_row;
+
+  auth = e_source_get_extension (source, E_SOURCE_EXTENSION_AUTHENTICATION);
+  e_source_authentication_set_host (auth, "cal.example.org");
+  webdav = e_source_get_extension (source, E_SOURCE_EXTENSION_WEBDAV_BACKEND);
+  e_source_webdav_set_resource_path (webdav, "/cal/a&b");
+
+  calendar = g_initable_new (GCAL_TYPE_STUB_CALENDAR, NULL, &error, "source", source, NULL);
+  g_assert_no_error (error);
+
+  gcal_calendar_management_page_activate (GCAL_CALENDAR_MANAGEMENT_PAGE (page), calendar);
+
+  url_row = ADW_ACTION_ROW (gtk_widget_get_template_child (page, GCAL_TYPE_EDIT_CALENDAR_PAGE, "calendar_url_row"));
+  g_assert_nonnull (url_row);
+  g_assert_nonnull (strstr (adw_action_row_get_subtitle (url_row), "&amp;"));
+
+  remove_row = GTK_WIDGET (gtk_widget_get_template_child (page, GCAL_TYPE_EDIT_CALENDAR_PAGE, "remove_button_row"));
+  export_row = gtk_widget_get_prev_sibling (remove_row);
+  g_clear_object (&captured_cancellable);
+  g_signal_emit_by_name (export_row, "activated");
+  g_assert_nonnull (captured_cancellable);
+  g_assert_false (g_cancellable_is_cancelled (captured_cancellable));
+
+  g_object_unref (page);
+  g_assert_true (g_cancellable_is_cancelled (captured_cancellable));
+
+  g_clear_object (&captured_cancellable);
   g_clear_object (&test_manager);
 }
 
@@ -231,6 +306,8 @@ main (int argc, char **argv)
   g_test_add_func ("/edit-calendar-page/export-releases-dialog", export_releases_the_file_dialog);
   g_test_add_func ("/edit-calendar-page/notifications-row-toggles-setting", notifications_row_toggles_setting);
   g_test_add_func ("/edit-calendar-page/notifications-row-preserves-others", notifications_row_preserves_other_muted_sources);
+  g_test_add_func ("/edit-calendar-page/local-without-file-and-null-parent", local_calendar_without_file_and_null_parent_does_not_crash);
+  g_test_add_func ("/edit-calendar-page/remote-url-escapes-markup-and-dispose-cancels-export", remote_url_escapes_markup_and_dispose_cancels_export);
 
   status = g_test_run ();
   g_application_set_default (NULL);

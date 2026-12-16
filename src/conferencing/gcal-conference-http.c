@@ -42,7 +42,7 @@ gcal_conference_http_request_new_conditional (const char *method, const char *ur
   gboolean loopback = host && (g_str_equal (host, "127.0.0.1") || g_str_equal (host, "::1"));
   GcalConferenceHttpRequest *request;
 
-  if (!parsed || !host || !method ||
+  if (!parsed || !host || !*host || !method ||
       (!g_str_equal (method, "GET") && !g_str_equal (method, "POST") &&
        !g_str_equal (method, "PATCH") && !g_str_equal (method, "DELETE")) ||
       g_uri_get_userinfo (parsed) || g_uri_get_fragment (parsed) ||
@@ -199,11 +199,58 @@ pending_http_free (PendingHttp *pending)
   g_byte_array_unref (pending->body);
   g_free (pending);
 }
-static void
-copy_header (const char *name, const char *value, gpointer data)
+typedef struct
 {
+  GHashTable *headers;
+  gsize bytes;
+  guint count;
+  gboolean too_many;
+  gboolean too_large;
+} HeaderCollection;
+
+static void
+collect_header (const char *name, const char *value, gpointer data)
+{
+  HeaderCollection *collection = data;
+
+  /* Once the response is rejected, later headers cannot change the verdict.
+   * Skip the strlen and byte accounting they would otherwise pay for. */
+  if (collection->too_many || collection->too_large)
+    return;
+
+  if (collection->count >= GCAL_CONFERENCE_HTTP_MAX_HEADERS)
+    {
+      collection->too_many = TRUE;
+      return;
+    }
+  collection->bytes += strlen (name) + strlen (value);
+  if (collection->bytes > GCAL_CONFERENCE_HTTP_MAX_HEADER_BYTES)
+    {
+      collection->too_large = TRUE;
+      return;
+    }
+  collection->count++;
   /* Retain response headers, never request Authorization. */
-  g_hash_table_replace (data, g_ascii_strdown (name, -1), g_strdup (value));
+  g_hash_table_replace (collection->headers, g_ascii_strdown (name, -1), g_strdup (value));
+}
+
+GHashTable *
+gcal_conference_http_collect_headers (SoupMessageHeaders *headers, GError **error)
+{
+  HeaderCollection collection = { 0 };
+
+  collection.headers = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  soup_message_headers_foreach (headers, collect_header, &collection);
+  if (collection.too_many || collection.too_large)
+    {
+      g_hash_table_unref (collection.headers);
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                           collection.too_many
+                             ? "Conference HTTP response has too many headers"
+                             : "Conference HTTP response headers exceed size limit");
+      return NULL;
+    }
+  return g_steal_pointer (&collection.headers);
 }
 static void read_next (GTask *task);
 static void
@@ -216,7 +263,7 @@ on_read (GObject *source, GAsyncResult *result, gpointer data)
   gsize length = chunk ? g_bytes_get_size (chunk) : 0;
 
   if (!chunk)
-    g_task_return_new_error (task, G_IO_ERROR, error->code == G_IO_ERROR_CANCELLED ? G_IO_ERROR_CANCELLED : G_IO_ERROR_FAILED,
+    g_task_return_new_error (task, G_IO_ERROR, g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ? G_IO_ERROR_CANCELLED : G_IO_ERROR_FAILED,
                              "Conference HTTP response could not be read");
   else if (length + pending->body->len > MAX_RESPONSE_SIZE)
     g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Conference HTTP response exceeds size limit");
@@ -227,11 +274,14 @@ on_read (GObject *source, GAsyncResult *result, gpointer data)
     }
   else
     {
-      g_autoptr (GHashTable) headers = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+      g_autoptr (GHashTable) headers = NULL;
       g_autoptr (GBytes) body = g_bytes_new (pending->body->data, pending->body->len);
-      soup_message_headers_foreach (soup_message_get_response_headers (pending->message), copy_header, headers);
-      g_task_return_pointer (task, gcal_conference_http_response_new (soup_message_get_status (pending->message), headers, body),
-                             (GDestroyNotify) gcal_conference_http_response_free);
+      headers = gcal_conference_http_collect_headers (soup_message_get_response_headers (pending->message), &error);
+      if (!headers)
+        g_task_return_error (task, g_steal_pointer (&error));
+      else
+        g_task_return_pointer (task, gcal_conference_http_response_new (soup_message_get_status (pending->message), headers, body),
+                               (GDestroyNotify) gcal_conference_http_response_free);
     }
 }
 static void
@@ -259,10 +309,19 @@ native_send_async (GcalConferenceHttp *self, GcalConferenceHttpRequest *request,
 {
   g_autoptr (GTask) task = g_task_new (self, cancellable, callback, data);
   GcalConferenceHttpPrivate *priv = gcal_conference_http_get_instance_private (self);
-  PendingHttp *pending = g_new0 (PendingHttp, 1);
 
   g_task_set_source_tag (task, gcal_conference_http_send_async);
-  pending->message = soup_message_new (request->method, request->uri);
+  g_task_set_check_cancellable (task, FALSE);
+  if (g_task_return_error_if_cancelled (task))
+    return;
+  g_autoptr (SoupMessage) message = soup_message_new (request->method, request->uri);
+  if (!message)
+    {
+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid conference HTTP request");
+      return;
+    }
+  PendingHttp *pending = g_new0 (PendingHttp, 1);
+  pending->message = g_steal_pointer (&message);
   if (request->if_match)
     soup_message_headers_replace (soup_message_get_request_headers (pending->message), "If-Match", request->if_match);
   pending->body = g_byte_array_new ();

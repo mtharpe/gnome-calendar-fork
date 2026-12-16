@@ -34,6 +34,11 @@ template $GcalConferenceSettings: Adw.PreferencesDialog {
         Gtk.Button signin_cancel {
           label: _("Cancel");
           valign: center;
+          tooltip-text: _("Cancel sign-in");
+
+          accessibility {
+            label: _("Cancel sign-in");
+          }
         }
       }
     }

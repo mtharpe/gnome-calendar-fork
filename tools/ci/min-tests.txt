@@ -1,5 +1,11 @@
-# Minimum number of tests each profile must run (tools/ci/check-test-results.py).
-# Both profiles ran 74 on 2026-12-05 (#65); 75 with search-provider-path (#73); 76 with date-chooser-null-item. Raise it when tests are added; fewer results
-# means a test vanished from the build, which must not pass. Used by CI and by the
-# test step of ./build.sh.
+# Exact number of tests the sdk-tests job runs (tools/ci/check-test-results.py).
+# CI passes --exact: fewer results means a test vanished from the build, and more
+# means a test was added without bumping this number, so both fail. Raise it in the
+# same change that adds a meson test. The tests in the meson "wayland" suite (see
+# tests/meson.build) are not run by the sdk-tests job and are not counted here; the
+# wayland-tests job counts them itself (5, from tools/ci/wayland-tests.txt).
+# 80 meson tests in tests/meson.build (27 in the array plus 53 explicit) minus the
+# 5 wayland-suite tests, plus "Validate appstream file", which
+# src/appdata/meson.build registers when appstreamcli is installed (the Flatpak
+# SDK and the sdk-tests job both have it).
 76

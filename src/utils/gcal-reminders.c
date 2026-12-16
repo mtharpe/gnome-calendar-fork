@@ -46,12 +46,14 @@ struct _GcalReminders
   GApplication *application; /* not owned */
   EReminderWatcher *watcher;
   GSettings *settings; /* muted-notification-sources */
+  GCancellable *cancellable;
   guint refresh_timer;
   guint missed_timer;
   gboolean weak_application;
   guint generation;
   GHashTable *revisions;
   GHashTable *shown; /* key -> EReminderData */
+  GHashTable *checking; /* key -> ReminderCheck* (unowned) */
 };
 
 G_DEFINE_FINAL_TYPE (GcalReminders, gcal_reminders, G_TYPE_OBJECT)
@@ -99,6 +101,7 @@ describe_when (const EReminderData *rd)
   g_autofree gchar *from = NULL;
   g_autofree gchar *to = NULL;
   gint64 now = g_get_real_time () / G_USEC_PER_SEC;
+  gint64 diff;
   gint64 minutes;
 
   if (!instance)
@@ -106,7 +109,8 @@ describe_when (const EReminderData *rd)
 
   start = gcal_reminder_datetime (e_cal_component_alarm_instance_get_occur_start (instance));
   end = gcal_reminder_datetime (e_cal_component_alarm_instance_get_occur_end (instance));
-  minutes = (e_cal_component_alarm_instance_get_occur_start (instance) - now + 30) / 60;
+  diff = e_cal_component_alarm_instance_get_occur_start (instance) - now;
+  minutes = diff >= 0 ? (diff + 30) / 60 : (diff - 30) / 60;
 
   if (minutes > 0)
     relative = g_strdup_printf (g_dngettext (NULL, "In %d minute", "In %d minutes", minutes), (gint) minutes);
@@ -612,8 +616,13 @@ check_reminder_thread (GTask *task, gpointer source, gpointer task_data, GCancel
   ECalComponent *component = e_reminder_data_get_component (check->rd);
   g_autoptr (ICalComponent) latest = NULL;
   g_autoptr (ICalComponent) requested = component ? i_cal_component_clone (e_cal_component_get_icalcomponent (component)) : NULL;
-  g_autofree gchar *email = gcal_reminder_dup_account_email (check->client);
+  g_autofree gchar *email = NULL;
   g_autoptr (GError) error = NULL;
+
+  if (g_task_return_error_if_cancelled (task))
+    return;
+
+  email = gcal_reminder_dup_account_email (check->client);
   if (!requested)
     {
       g_task_return_int (task, 0);
@@ -625,16 +634,19 @@ check_reminder_thread (GTask *task, gpointer source, gpointer task_data, GCancel
       if (rid && *rid)
         {
           g_autoptr (ICalTime) occurrence = i_cal_time_new_from_string (rid);
-          i_cal_component_set_recurrenceid (requested, occurrence);
-          g_autoptr (ICalProperty) start = i_cal_component_get_first_property (requested, I_CAL_DTSTART_PROPERTY);
-          g_autoptr (ICalProperty) recur = i_cal_component_get_first_property (requested, I_CAL_RECURRENCEID_PROPERTY);
-          g_autoptr (ICalParameter) tzid = start ? i_cal_property_get_first_parameter (start, I_CAL_TZID_PARAMETER) : NULL;
-          if (tzid && recur && !i_cal_time_is_utc (occurrence))
+          if (occurrence && !i_cal_time_is_null_time (occurrence))
             {
-              /* Parameters belong to one libical property. Reusing DTSTART's
-               * TZID here would make component cleanup free it twice. */
-              g_autoptr (ICalParameter) occurrence_zone = i_cal_parameter_clone (tzid);
-              i_cal_property_set_parameter (recur, occurrence_zone);
+              i_cal_component_set_recurrenceid (requested, occurrence);
+              g_autoptr (ICalProperty) start = i_cal_component_get_first_property (requested, I_CAL_DTSTART_PROPERTY);
+              g_autoptr (ICalProperty) recur = i_cal_component_get_first_property (requested, I_CAL_RECURRENCEID_PROPERTY);
+              g_autoptr (ICalParameter) tzid = start ? i_cal_property_get_first_parameter (start, I_CAL_TZID_PARAMETER) : NULL;
+              if (tzid && recur && !i_cal_time_is_utc (occurrence) && !i_cal_time_is_date (occurrence))
+                {
+                  /* Parameters belong to one libical property. Reusing DTSTART's
+                   * TZID here would make component cleanup free it twice. */
+                  g_autoptr (ICalParameter) occurrence_zone = i_cal_parameter_clone (tzid);
+                  i_cal_property_set_parameter (recur, occurrence_zone);
+                }
             }
         }
     }
@@ -671,11 +683,14 @@ on_reminder_checked (GObject *source, GAsyncResult *result, gpointer user_data)
 {
   GcalReminders *self = GCAL_REMINDERS (source);
   ReminderCheck *check = g_task_get_task_data (G_TASK (result));
+  g_autofree gchar *key = reminder_key (check->rd);
   g_autoptr (GError) error = NULL;
   gint allowed = g_task_propagate_int (G_TASK (result), &error);
+
+  if (self->checking && g_hash_table_lookup (self->checking, key) == check)
+    g_hash_table_remove (self->checking, key);
   if (!self->application || error || check->generation != self->generation)
     return;
-  g_autofree gchar *key = reminder_key (check->rd);
   if (check->revision != GPOINTER_TO_UINT (g_hash_table_lookup (self->revisions, key)))
     return;
   if (allowed == REMINDER_SERIES_COPY)
@@ -736,19 +751,23 @@ on_reminder_checked (GObject *source, GAsyncResult *result, gpointer user_data)
 static void
 queue_reminder_check (GcalReminders *self, const EReminderData *rd, ReminderAction action, gint64 when)
 {
+  g_autofree gchar *key = NULL;
+
   if (!self->application)
     return;
+  key = reminder_key (rd);
   if (action == REMINDER_SHOW)
     {
       gint64 until = occurrence_snoozed_until (self, rd);
       if (until > g_get_real_time () / G_USEC_PER_SEC)
         {
           e_reminder_watcher_snooze (self->watcher, rd, until);
-          g_autofree gchar *key = reminder_key (rd);
           forget (self, key);
           return;
         }
     }
+  if (self->checking && g_hash_table_contains (self->checking, key))
+    return;
   ECalClient *client = e_reminder_watcher_ref_opened_client (self->watcher, e_reminder_data_get_source_uid (rd));
   if (!client)
     return; /* Retry after the watcher has opened the account. */
@@ -758,9 +777,10 @@ queue_reminder_check (GcalReminders *self, const EReminderData *rd, ReminderActi
   check->action = action;
   check->when = when;
   check->generation = self->generation;
-  g_autofree gchar *key = reminder_key (rd);
   check->revision = GPOINTER_TO_UINT (g_hash_table_lookup (self->revisions, key));
-  g_autoptr (GTask) task = g_task_new (self, NULL, on_reminder_checked, NULL);
+  if (self->checking)
+    g_hash_table_replace (self->checking, g_strdup (key), check);
+  g_autoptr (GTask) task = g_task_new (self, self->cancellable, on_reminder_checked, NULL);
   g_task_set_task_data (task, check, (GDestroyNotify) reminder_check_free);
   g_task_run_in_thread (task, check_reminder_thread);
 }
@@ -771,13 +791,134 @@ show_reminder (GcalReminders *self, const EReminderData *rd)
   queue_reminder_check (self, rd, REMINDER_SHOW, 0);
 }
 
+static ICalTimezone *
+reminder_default_ical_timezone (void)
+{
+  g_autoptr (GTimeZone) local = gcal_util_get_app_timezone_or_local ();
+  ICalTimezone *zone = local ? gcal_timezone_to_icaltimezone (local) : NULL;
+  return zone ?: i_cal_timezone_get_utc_timezone ();
+}
+
+static ICalTimezone *
+component_property_timezone (ECalComponent    *component,
+                             ICalPropertyKind  kind,
+                             ICalTimezone     *fallback)
+{
+  ICalComponent *ical = component ? e_cal_component_get_icalcomponent (component) : NULL;
+  g_autoptr (ICalProperty) prop = ical ? i_cal_component_get_first_property (ical, kind) : NULL;
+  g_autoptr (ICalParameter) tzid_param = prop ? i_cal_property_get_first_parameter (prop, I_CAL_TZID_PARAMETER) : NULL;
+  ICalTimezone *zone = NULL;
+
+  if (tzid_param)
+    {
+      const gchar *tzid = i_cal_parameter_get_tzid (tzid_param);
+      if (g_strcmp0 (tzid, "UTC") == 0)
+        zone = i_cal_timezone_get_utc_timezone ();
+      else
+        {
+          zone = i_cal_timezone_get_builtin_timezone (tzid);
+          if (!zone)
+            zone = i_cal_timezone_get_builtin_timezone_from_tzid (tzid);
+        }
+    }
+
+  return zone ?: fallback;
+}
+
+static gboolean
+reminder_matches_withdraw (const EReminderData   *rd,
+                           const gchar           *rid,
+                           ICalTime              *target_time,
+                           gboolean               target_is_date,
+                           gint64                 target_start,
+                           ICalTimezone          *default_zone,
+                           GcalRecurrenceModType  mod)
+{
+  ECalComponent *component = e_reminder_data_get_component (rd);
+  ECalComponentAlarmInstance *instance = e_reminder_data_get_instance (rd);
+  g_autofree gchar *candidate_rid = reminder_rid (rd);
+  g_autoptr (ICalTime) candidate_time = (candidate_rid && *candidate_rid) ? i_cal_time_new_from_string (candidate_rid) : NULL;
+  gboolean candidate_valid = candidate_time && !i_cal_time_is_null_time (candidate_time);
+  gboolean candidate_is_date = candidate_valid && i_cal_time_is_date (candidate_time);
+  gint64 candidate_occur_start = instance ? (gint64) e_cal_component_alarm_instance_get_occur_start (instance) : 0;
+  gint64 candidate_rid_start = 0;
+
+  if (mod == GCAL_RECURRENCE_MOD_ALL)
+    return TRUE;
+
+  if (candidate_valid && !candidate_is_date)
+    {
+      ICalTimezone *zone = i_cal_time_is_utc (candidate_time)
+                         ? i_cal_timezone_get_utc_timezone ()
+                         : component_property_timezone (component,
+                                                        e_cal_component_is_instance (component) ? I_CAL_RECURRENCEID_PROPERTY : I_CAL_DTSTART_PROPERTY,
+                                                        default_zone);
+      candidate_rid_start = (gint64) i_cal_time_as_timet_with_zone (candidate_time, zone);
+    }
+
+  if (mod == GCAL_RECURRENCE_MOD_THIS_AND_FUTURE)
+    {
+      if (target_is_date && candidate_is_date)
+        return i_cal_time_compare_date_only (candidate_time, target_time) >= 0;
+      if (target_start > 0)
+        {
+          if (candidate_occur_start > 0)
+            return candidate_occur_start >= target_start;
+          if (candidate_rid_start > 0)
+            return candidate_rid_start >= target_start;
+        }
+      return !rid || !*rid;
+    }
+
+  if ((!rid || !*rid) && target_start <= 0)
+    return !candidate_rid || !*candidate_rid;
+  if (target_is_date && candidate_is_date)
+    return i_cal_time_compare_date_only (candidate_time, target_time) == 0;
+  if (target_start > 0)
+    {
+      if (candidate_rid_start > 0)
+        return candidate_rid_start == target_start;
+      if (candidate_occur_start > 0)
+        return candidate_occur_start == target_start;
+    }
+  return g_strcmp0 (rid, candidate_rid) == 0;
+}
+
 void
-gcal_reminders_withdraw_event (GApplication *application, const gchar *source_uid, const gchar *uid, const gchar *rid, gboolean whole_series)
+gcal_reminders_withdraw_event (GApplication          *application,
+                               const gchar           *source_uid,
+                               const gchar           *uid,
+                               const gchar           *rid,
+                               gint64                 occur_start,
+                               GcalRecurrenceModType  mod)
 {
   GcalReminders *self = application ? g_object_get_data (G_OBJECT (application), "gcal-reminders") : NULL;
+  ICalTimezone *default_zone;
+  g_autoptr (ICalTime) target_time = NULL;
+  gboolean target_is_date = FALSE;
+  gint64 target_start = occur_start;
+
   if (!self)
     return;
   self->generation++; /* Invalidate accepted snapshots fetched before this decline. */
+
+  default_zone = reminder_default_ical_timezone ();
+  if (rid && *rid)
+    {
+      target_time = i_cal_time_new_from_string (rid);
+      if (target_time && !i_cal_time_is_null_time (target_time))
+        {
+          target_is_date = i_cal_time_is_date (target_time);
+          if (target_start <= 0)
+            {
+              ICalTimezone *zone = target_is_date ? default_zone
+                                 : i_cal_time_is_utc (target_time) ? i_cal_timezone_get_utc_timezone ()
+                                 : default_zone;
+              target_start = (gint64) i_cal_time_as_timet_with_zone (target_time, zone);
+            }
+        }
+    }
+
   g_autoptr (GHashTable) records = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, e_reminder_data_free);
   GHashTableIter iter;
   gpointer key, value;
@@ -796,10 +937,9 @@ gcal_reminders_withdraw_event (GApplication *application, const gchar *source_ui
     {
       EReminderData *rd = value;
       ECalComponent *component = e_reminder_data_get_component (rd);
-      g_autofree gchar *candidate_rid = reminder_rid (rd);
       if (component && g_strcmp0 (source_uid, e_reminder_data_get_source_uid (rd)) == 0 &&
           g_strcmp0 (uid, e_cal_component_get_uid (component)) == 0 &&
-          (whole_series || g_strcmp0 (rid, candidate_rid) == 0))
+          reminder_matches_withdraw (rd, rid, target_time, target_is_date, target_start, default_zone, mod))
         {
           forget (self, key);
           e_reminder_watcher_dismiss (self->watcher, rd, NULL, on_dismissed_cb, NULL);
@@ -901,10 +1041,10 @@ on_open_action (GSimpleAction *action,
 
   if (component)
     {
-      g_autofree gchar *rid = e_cal_component_get_recurid_as_string (component);
+      g_autofree gchar *rid = reminder_rid (rd);
 
-      uuid = rid ? g_strdup_printf ("%s:%s:%s", e_reminder_data_get_source_uid (rd), e_cal_component_get_uid (component), rid)
-                 : g_strdup_printf ("%s:%s", e_reminder_data_get_source_uid (rd), e_cal_component_get_uid (component));
+      uuid = rid && *rid ? g_strdup_printf ("%s:%s:%s", e_reminder_data_get_source_uid (rd), e_cal_component_get_uid (component), rid)
+                         : g_strdup_printf ("%s:%s", e_reminder_data_get_source_uid (rd), e_cal_component_get_uid (component));
       g_action_group_activate_action (G_ACTION_GROUP (self->application), "open-event", g_variant_new_string (uuid));
     }
 
@@ -924,7 +1064,7 @@ on_triggered_cb (EReminderWatcher *watcher,
     show_reminder (self, l->data);
 }
 
-static gboolean recheck_saved_cb (gpointer user_data);
+static void recheck_saved (GcalReminders *self);
 
 /* Dismissed or snoozed elsewhere: take the notification down. */
 static void
@@ -949,7 +1089,7 @@ on_changed_cb (EReminderWatcher *watcher,
   for (guint i = 0; i < gone->len; i++)
     forget (self, g_ptr_array_index (gone, i));
   prune_dismissed_copies (self);
-  recheck_saved_cb (self);
+  recheck_saved (self);
 }
 
 /* Muting a calendar takes down the notifications it already sent. Unmuted
@@ -1007,6 +1147,45 @@ show_missed_cb (gpointer user_data)
   return G_SOURCE_REMOVE;
 }
 
+static void
+recheck_saved (GcalReminders *self)
+{
+  g_autoptr (GHashTable) seen = NULL;
+  GSList *lists[2];
+  gint64 now;
+  GHashTableIter iter;
+  gpointer key, value;
+
+  if (!self->application)
+    return;
+
+  seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  lists[0] = e_reminder_watcher_dup_past (self->watcher);
+  lists[1] = e_reminder_watcher_dup_snoozed (self->watcher);
+  now = g_get_real_time () / G_USEC_PER_SEC;
+  for (guint i = 0; i < G_N_ELEMENTS (lists); i++)
+    {
+      for (GSList *l = lists[i]; l; l = l->next)
+        {
+          ECalComponentAlarmInstance *instance = e_reminder_data_get_instance (l->data);
+          gchar *k = reminder_key (l->data);
+
+          if (g_hash_table_add (seen, k))
+            {
+              if (i == 0 && instance && e_cal_component_alarm_instance_get_occur_end (instance) > now)
+                queue_reminder_check (self, l->data, REMINDER_SHOW, 0);
+              else
+                queue_reminder_check (self, l->data, REMINDER_RECHECK, 0);
+            }
+        }
+      g_slist_free_full (lists[i], e_reminder_data_free);
+    }
+  g_hash_table_iter_init (&iter, self->shown);
+  while (g_hash_table_iter_next (&iter, &key, &value))
+    if (!g_hash_table_contains (seen, key))
+      queue_reminder_check (self, value, REMINDER_RECHECK, 0);
+}
+
 static gboolean
 recheck_saved_cb (gpointer user_data)
 {
@@ -1016,25 +1195,7 @@ recheck_saved_cb (gpointer user_data)
       self->refresh_timer = 0;
       return G_SOURCE_REMOVE;
     }
-  GSList *lists[] = { e_reminder_watcher_dup_past (self->watcher), e_reminder_watcher_dup_snoozed (self->watcher) };
-  gint64 now = g_get_real_time () / G_USEC_PER_SEC;
-  for (guint i = 0; i < G_N_ELEMENTS (lists); i++)
-    {
-      for (GSList *l = lists[i]; l; l = l->next)
-        {
-          ECalComponentAlarmInstance *instance = e_reminder_data_get_instance (l->data);
-          if (i == 0 && instance && e_cal_component_alarm_instance_get_occur_end (instance) > now)
-            queue_reminder_check (self, l->data, REMINDER_SHOW, 0);
-          else
-            queue_reminder_check (self, l->data, REMINDER_RECHECK, 0);
-        }
-      g_slist_free_full (lists[i], e_reminder_data_free);
-    }
-  GHashTableIter iter;
-  gpointer key, value;
-  g_hash_table_iter_init (&iter, self->shown);
-  while (g_hash_table_iter_next (&iter, &key, &value))
-    queue_reminder_check (self, value, REMINDER_RECHECK, 0);
+  recheck_saved (self);
   return G_SOURCE_CONTINUE;
 }
 
@@ -1045,10 +1206,14 @@ gcal_reminders_finalize (GObject *object)
 
   if (self->weak_application)
     gcal_reminders_stop (self);
+  if (self->cancellable)
+    g_cancellable_cancel (self->cancellable);
   if (self->refresh_timer)
     g_source_remove (self->refresh_timer);
+  g_clear_object (&self->cancellable);
   g_clear_object (&self->watcher);
   g_clear_object (&self->settings);
+  g_clear_pointer (&self->checking, g_hash_table_unref);
   g_clear_pointer (&self->shown, g_hash_table_unref);
   g_clear_pointer (&self->revisions, g_hash_table_unref);
 
@@ -1064,8 +1229,10 @@ gcal_reminders_class_init (GcalRemindersClass *klass)
 static void
 gcal_reminders_init (GcalReminders *self)
 {
+  self->cancellable = g_cancellable_new ();
   self->revisions = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
   self->shown = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, e_reminder_data_free);
+  self->checking = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 }
 
 static void
@@ -1178,8 +1345,15 @@ gcal_reminders_stop (GcalReminders *self)
       g_source_remove (self->refresh_timer);
       self->refresh_timer = 0;
     }
+  if (self->cancellable)
+    {
+      g_cancellable_cancel (self->cancellable);
+      g_clear_object (&self->cancellable);
+    }
   if (self->watcher)
     g_signal_handlers_disconnect_by_data (self->watcher, self);
   g_clear_object (&self->watcher);
+  if (self->checking)
+    g_hash_table_remove_all (self->checking);
   g_hash_table_remove_all (self->shown);
 }

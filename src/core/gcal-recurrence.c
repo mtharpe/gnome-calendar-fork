@@ -167,11 +167,13 @@ gcal_recurrence_parse_recurrence_rules (ECalComponent *comp)
   if (!e_cal_component_has_recurrences (comp))
     return NULL;
 
-  recur = gcal_recurrence_new ();
   icalcomp = e_cal_component_get_icalcomponent (comp);
 
   prop = i_cal_component_get_first_property (icalcomp, I_CAL_RRULE_PROPERTY);
-  g_return_val_if_fail (prop != NULL, NULL);
+  if (!prop)
+    return NULL;
+
+  recur = gcal_recurrence_new ();
 
   rrule = i_cal_property_get_rrule (prop);
 

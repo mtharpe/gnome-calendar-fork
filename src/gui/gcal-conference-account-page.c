@@ -173,6 +173,16 @@ on_meetings_row_activated (AdwActionRow *row, GcalConferenceAccountPage *self)
 {
   open_meetings_page (self);
 }
+static const char *
+workstation_account_provider_name (const char *provider_id)
+{
+  if (!g_strcmp0 (provider_id, "teams"))
+    return "Microsoft";
+  if (!g_strcmp0 (provider_id, "meet"))
+    return "Google";
+  return gcal_conference_ui_provider_name (provider_id);
+}
+
 static void
 rebuild (GcalConferenceAccountPage *self)
 {
@@ -203,9 +213,14 @@ rebuild (GcalConferenceAccountPage *self)
   else
     gtk_widget_remove_css_class (GTK_WIDGET (self->status_label), "warning");
 
+  const char *account_provider = workstation_account_provider_name (provider_id);
   g_autofree char *description = g_strdup_printf (_ ("Calendars where “Add %s Meeting” appears when you create an event."), service);
   adw_preferences_group_set_description (self->use_with_group, description);
-  adw_preferences_group_set_description (self->remove_group, bound ? _ ("Google Meet comes with your Google account. Removing it here removes Meet from Calendar, not your Google account.") : NULL);
+  g_autofree char *remove_description = bound
+    ? g_strdup_printf (_ ("%s comes with your %s account. Removing it here removes %s from Calendar, not your %s account."),
+                       service, account_provider, service, account_provider)
+    : NULL;
+  adw_preferences_group_set_description (self->remove_group, remove_description);
 
   g_autoptr (GPtrArray) keys = g_ptr_array_new_with_free_func (g_free);
   g_autoptr (GPtrArray) names = g_ptr_array_new_with_free_func (g_free);
@@ -452,7 +467,9 @@ on_remove_account (AdwButtonRow *row, GcalConferenceAccountPage *self)
   g_autoptr (GcalConferenceConnection) connection = dup_connection (self);
   if (!connection)
     return;
-  const char *service = gcal_conference_ui_provider_name (gcal_conference_connection_get_provider (connection));
+  const char *provider_id = gcal_conference_connection_get_provider (connection);
+  const char *service = gcal_conference_ui_provider_name (provider_id);
+  const char *account_provider = workstation_account_provider_name (provider_id);
   if (is_being_removed (self->uuid))
     {
       gcal_conference_ui_alert (GTK_WIDGET (self), _ ("Removal in Progress"), _ ("This account is already being removed."));
@@ -479,7 +496,8 @@ on_remove_account (AdwButtonRow *row, GcalConferenceAccountPage *self)
   gboolean review = owned && self->meetings && gcal_conference_meetings_get_records (self->meetings)->len > 0;
   g_autofree char *heading = g_strdup_printf (_ ("Remove %s Account?"), service);
   g_autofree char *forget = bound
-    ? g_strdup_printf (_ ("Calendar will stop using %s with this Google account and forget it, including which calendars use it. Your Google account stays in Online Accounts."), service)
+    ? g_strdup_printf (_ ("Calendar will stop using %s with this %s account and forget it, including which calendars use it. Your %s account stays in Online Accounts."),
+                       service, account_provider, account_provider)
     : g_strdup_printf (_ ("Calendar will sign out of %s and forget this account, including which calendars use it. Your %s account itself isn’t affected."), service, service);
   g_autofree char *meetings = owned ? g_strdup_printf (_ ("Calendar still has meetings it created with this account. Those meetings stay on %s and Calendar stops tracking them."), service) : NULL;
   g_autofree char *body = meetings ? g_strdup_printf ("%s\n\n%s", forget, meetings) : g_strdup (forget);

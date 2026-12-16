@@ -45,6 +45,10 @@ G_DECLARE_DERIVABLE_TYPE (GcalCalendar, gcal_calendar, GCAL, CALENDAR, GObject)
 struct _GcalCalendarClass
 {
   GObjectClass parent_class;
+
+  gboolean (*is_read_only) (GcalCalendar *self);
+
+  gpointer padding[8];
 };
 
 GQuark               gcal_calendar_error_quark                   (void);
@@ -59,6 +63,8 @@ GcalCalendar*        gcal_calendar_new_finish                    (GAsyncResult  
                                                                   GError            **error);
 
 ECalClient*          gcal_calendar_get_client                    (GcalCalendar       *self);
+
+const gchar*         gcal_calendar_get_email_address             (GcalCalendar       *self);
 
 const GdkRGBA*       gcal_calendar_get_color                     (GcalCalendar       *self);
 

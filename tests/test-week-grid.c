@@ -14,6 +14,7 @@
 
 #include "gcal-application.h"
 #include "gcal-event.h"
+#include "gcal-event-widget.h"
 #include "gcal-range-tree.h"
 #include "gcal-stub-calendar.h"
 #include "gcal-utils.h"
@@ -180,6 +181,88 @@ week_grid_now_strip_after_spring_forward (void)
     g_unsetenv ("TZ");
 }
 
+static GcalEvent *
+make_event_from_ics (const gchar *ics)
+{
+  g_autoptr (ECalComponent) component = e_cal_component_new_from_string (ics);
+  g_autoptr (GcalCalendar) calendar = gcal_stub_calendar_new (NULL, NULL);
+
+  g_assert_nonnull (component);
+  g_assert_nonnull (calendar);
+  return gcal_event_new (calendar, component, NULL);
+}
+
+static void
+week_grid_non_local_timezone_event_allocates_in_local_column (void)
+{
+  g_autofree gchar *saved_tz = g_strdup (g_getenv ("TZ"));
+  g_autoptr (GListStore) model = g_list_store_new (GCAL_TYPE_EVENT);
+  g_autoptr (GDateTime) date = NULL;
+  g_autoptr (GcalEvent) sunday_evening_utc_monday = NULL;
+  GtkWidget *window;
+  GtkWidget *grid;
+  GtkWidget *event_widget = NULL;
+  graphene_rect_t bounds;
+  gdouble column_width;
+
+  /* 2026-11-16 02:00 UTC is Sunday 2026-11-15 18:00 in America/Los_Angeles. */
+  g_setenv ("TZ", "America/Los_Angeles", TRUE);
+  sunday_week_start = TRUE;
+
+  date = g_date_time_new_local (2026, 11, 18, 12, 0, 0);
+  sunday_evening_utc_monday = make_event_from_ics (
+    "BEGIN:VEVENT\nUID:tz-week@example\nDTSTAMP:20261101T000000Z\n"
+    "DTSTART:20261116T020000Z\nDTEND:20261116T030000Z\nSUMMARY:Evening sync\nEND:VEVENT\n");
+
+  g_list_store_append (model, sunday_evening_utc_monday);
+
+  window = gtk_window_new ();
+  grid = g_object_new (GCAL_TYPE_WEEK_GRID, NULL);
+  gcal_week_grid_set_model (GCAL_WEEK_GRID (grid), G_LIST_MODEL (model));
+  gcal_week_grid_set_date (GCAL_WEEK_GRID (grid), date);
+  gtk_window_set_default_size (GTK_WINDOW (window), 800, 2927);
+  gtk_window_set_child (GTK_WINDOW (window), grid);
+  gtk_window_present (GTK_WINDOW (window));
+  gtk_test_widget_wait_for_draw (grid);
+
+  for (GtkWidget *child = gtk_widget_get_first_child (grid);
+       child != NULL;
+       child = gtk_widget_get_next_sibling (child))
+    {
+      if (GCAL_IS_EVENT_WIDGET (child))
+        event_widget = child;
+    }
+
+  g_assert_nonnull (event_widget);
+  g_assert_true (gtk_widget_compute_bounds (event_widget, grid, &bounds));
+  column_width = gtk_widget_get_width (grid) / (gdouble) GCAL_N_WEEKDAYS;
+  /* Must be allocated in Sunday (column 0), not UTC Monday (column 1). */
+  g_assert_cmpint ((gint) floor (bounds.origin.x / column_width), ==, 0);
+
+  gtk_window_destroy (GTK_WINDOW (window));
+  sunday_week_start = FALSE;
+
+  if (saved_tz)
+    g_setenv ("TZ", saved_tz, TRUE);
+  else
+    g_unsetenv ("TZ");
+}
+
+static void
+week_grid_disconnects_model_on_dispose (void)
+{
+  g_autoptr (GcalEvent) event = make_event ();
+  g_autoptr (GListStore) model = g_list_store_new (GCAL_TYPE_EVENT);
+  g_autoptr (GcalWeekGrid) grid = GCAL_WEEK_GRID (g_object_ref_sink (g_object_new (GCAL_TYPE_WEEK_GRID, NULL)));
+
+  gcal_week_grid_set_model (grid, G_LIST_MODEL (model));
+  g_object_run_dispose (G_OBJECT (grid));
+
+  /* Mutating the model after dispose must not invoke callbacks on the disposed grid. */
+  g_list_store_append (model, event);
+  g_list_store_remove_all (model);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -193,6 +276,8 @@ main (int argc, char **argv)
 
   g_test_add_func ("/week-grid/reuses-layout-children", week_grid_reuses_layout_children);
   g_test_add_func ("/week-grid/now-strip-after-spring-forward", week_grid_now_strip_after_spring_forward);
+  g_test_add_func ("/week-grid/non-local-timezone-allocates-in-local-column", week_grid_non_local_timezone_event_allocates_in_local_column);
+  g_test_add_func ("/week-grid/disconnects-model-on-dispose", week_grid_disconnects_model_on_dispose);
 
   status = g_test_run ();
   g_application_set_default (NULL);

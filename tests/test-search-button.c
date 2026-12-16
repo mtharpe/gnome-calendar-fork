@@ -324,6 +324,48 @@ query_escapes_text (void)
   g_clear_object (&last_cancellable);
 }
 
+static void
+dispose_cancels_timer_and_search (void)
+{
+  GtkWidget *window = NULL;
+  GtkWidget *button = new_controlled_button (&window);
+  GtkWidget *entry = search_entry_of (button);
+  g_autoptr (GCancellable) in_flight = NULL;
+  g_autoptr (GtkWidget) held_button = g_object_ref (button);
+
+  /* Pending debounce timer must be removed during dispose, even if an extra
+   * reference keeps the widget from finalizing immediately. */
+  type_and_wait_for_debounce (entry, "pending");
+  g_assert_true (debounce_pending ());
+
+  controlled_button = NULL;
+  gtk_window_destroy (GTK_WINDOW (window));
+  g_object_run_dispose (G_OBJECT (held_button));
+  g_assert_false (debounce_pending ());
+  g_clear_object (&held_button);
+
+  /* Active search cancellable must be cancelled during dispose too. */
+  button = new_controlled_button (&window);
+  entry = search_entry_of (button);
+  held_button = g_object_ref (button);
+
+  type_and_wait_for_debounce (entry, "active");
+  dispatch_debounce ();
+  g_assert_nonnull (last_cancellable);
+  in_flight = g_object_ref (last_cancellable);
+  g_assert_false (g_cancellable_is_cancelled (in_flight));
+
+  controlled_button = NULL;
+  gtk_window_destroy (GTK_WINDOW (window));
+  g_object_run_dispose (G_OBJECT (held_button));
+  g_assert_true (g_cancellable_is_cancelled (in_flight));
+
+  flush_main_context ();
+  g_clear_object (&held_button);
+  g_clear_pointer (&last_query, g_free);
+  g_clear_object (&last_cancellable);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -339,6 +381,7 @@ main (int argc, char **argv)
   g_test_add_func ("/search-button/debounce-and-cancel", search_is_debounced_and_cancelled);
   g_test_add_func ("/search-button/does-not-leak-button", search_does_not_leak_the_button);
   g_test_add_func ("/search-button/query-escapes-text", query_escapes_text);
+  g_test_add_func ("/search-button/dispose-cancels-timer-and-search", dispose_cancels_timer_and_search);
 
   status = g_test_run ();
   g_application_set_default (NULL);

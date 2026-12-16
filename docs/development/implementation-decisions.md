@@ -1,13 +1,16 @@
 # Implementation decisions and review record
 
+> Historical record. The current state is in `current-state.md`; passages marked
+> "Superseded" below no longer hold.
+
 These decisions are recorded in execution order. The current user-facing limits
 are summarized in `custom-calendar.md`.
 
 ## Rulings I made
 
-1. Ruling: use the already separate upstream clone as the isolated checkout, without another linked worktree — approved plan explicitly specifies this — cost if wrong: no further isolation within the new fork.
+1. Ruling (Superseded by AGENTS.md: work happens in ci/* worktrees): use the already separate upstream clone as the isolated checkout, without another linked worktree — approved plan explicitly specifies this — cost if wrong: no further isolation within the new fork.
 
-2. Ruling: user requires all development to stay inside the Debian container — host Flatpak build stopped with SIGINT; no app installed — host SDK route abandoned; build newer GTK/libadwaita in container-private prefix instead.
+2. Ruling (Superseded by AGENTS.md: CI is the official check, no local builds): user requires all development to stay inside the Debian container — host Flatpak build stopped with SIGINT; no app installed — host SDK route abandoned; build newer GTK/libadwaita in container-private prefix instead.
 
 3. Task 2: Ruling: expose a pure ESource snapshot resolver alongside the registry wrapper — tests use real ESource objects without accessing user D-Bus accounts; same production resolution path — cost if wrong: additional small internal interface.
 
@@ -41,7 +44,7 @@ are summarized in `custom-calendar.md`.
 
 18. Task 8: Ruling: expose Task4 URI validation as a shared pure function rather than duplicate domain/host-token checks in provider adapters — prevents invitations and provider resource validation diverging — cost if wrong: one additional internal event API.
 
-19. Task 8: Ruling: Zoom capability stays disabled unless compiled public registration and explicit live-verification flag are present; transport fixtures supply their own registration metadata — no real registrations/accounts have been supplied — cost if wrong: live support remains gated despite passing protocol fixtures.
+19. Task 8: Ruling (Superseded: local-session mode needs no registration): Zoom capability stays disabled unless compiled public registration and explicit live-verification flag are present; transport fixtures supply their own registration metadata — no real registrations/accounts have been supplied — cost if wrong: live support remains gated despite passing protocol fixtures.
 
 20. Task 8: Ruling: Zoom recurring series use documented type3 unscheduled meetings, while EDS alone schedules occurrences; support remains live gated — avoids inventing a fixed-recurrence mapping or duplicate provider invitations — cost if wrong: type3 availability/link lifetime may restrict recurring support after live validation.
 
@@ -85,7 +88,7 @@ are summarized in `custom-calendar.md`.
 
 40. Task 14: Ruling: retain only narrow declined-reminder lookup/identity helpers from the old invitations framework; use the native conference public-link parser — avoids importing unrelated old mail/RSVP/Zoom-account functionality into upstream — cost if wrong: unrelated old custom features remain only in the preserved older repository, not this conferencing fork.
 
-41. Task 14: Ruling: no GitHub CI workflow is enabled in this change — container-local SDK/native verification is available and remote CI execution/publishing is outside the current container-only development instruction — cost if wrong: automated remote checks must be set up separately.
+41. Task 14: Ruling (Superseded: tests.yml and release.yml exist): no GitHub CI workflow is enabled in this change — container-local SDK/native verification is available and remote CI execution/publishing is outside the current container-only development instruction — cost if wrong: automated remote checks must be set up separately.
 
 ## Final independent review
 
@@ -104,6 +107,8 @@ external prerequisites, not verified minor fixes. No production-readiness claim.
 This revision follows the local-session design, not the original OAuth default.
 The full hosting feature is unfinished: no authenticated provider test accounts
 are available, and no Zoom/Meet/Teams website adapter is implemented or enabled.
+(Superseded: Zoom and Meet are implemented and enabled, Teams is implemented and
+disabled; see `current-state.md`.)
 
 1. Enable website adapters only against observed stable identity, scheduling and
    calendar-sync contracts. The old global Zoom session and meeting-number-only
@@ -148,3 +153,50 @@ implementation and authenticated testing are unfinished.
    real sandboxed browser cases. Cost: packaged browser integration is not yet
    verified; do not interpret 27 SDK passes plus one skip as 28 browser-capable
    passes or enable website adapters from it.
+
+## Production-readiness task 4 (2026-12-13)
+
+`gcal_conference_split_action_parse` is the one checked reader of a split
+journal action (`a{sv}`, exactly eight keys). Validation and every manager site
+use it. Its strings are borrowed from the action variant, so callers keep that
+variant alive for as long as they use the result. The rid/mod pairing stays in
+`gcal_conference_operation_validate_split`, because it is a cross-key rule, not
+a key check. A manager site that cannot parse the action it needs marks the
+operation `NEEDS_ATTENTION` with `GCAL_CONFERENCE_ERROR_STORAGE`; helpers
+without a task either skip that action or return FALSE to a caller that stops.
+Valid journals behave as before.
+
+## Range-tree query pruning (2026-12-13)
+
+The pruned range-tree queries (`get_data_at_range`, `has_entries_at_range`,
+`count_entries_at_range`) must return exactly what an unfiltered in-order walk
+filtered by `gcal_range_calculate_overlap` returns; pruning is only an
+optimization.
+
+- The subtree-max and in-order stop bounds use strict comparisons. A range whose
+  end equals `query_start` (a zero-length range at exactly `query_start`) or
+  whose start equals `query_end` still overlaps by
+  `gcal_range_calculate_overlap`, so the boundary node is visited and left to
+  the gather function. This restores the week-view case where a zero-duration
+  event and a second event at the same instant need separate columns.
+- `gcal_range_compare` and `gcal_range_calculate_overlap` order any pair
+  involving a `GCAL_RANGE_DATE_ONLY` range by date stamps, while the cached
+  subtree maximum and the in-order stop compare `GDateTime` instants. The two
+  only agree for a tree that holds no `GCAL_RANGE_DATE_ONLY` range and is
+  queried by a `GCAL_RANGE_DEFAULT` range. `GcalRangeTree` marks a tree
+  "has date-only" on the first such insert (sticky, never cleared) and every
+  other combination falls back to the full in-order walk. The only mixed tree in
+  the code base is the date chooser's, and its queries are one day at a time, so
+  the lost pruning is negligible.
+- The gather functions stop early on `GCAL_RANGE_AFTER` only when the pruned
+  walk is in use; on the full walk a position is not necessarily monotonic, so
+  the walk continues. This keeps the fallback identical to a plain filtered
+  scan.
+- Tests: `/range-tree/zero-length-overlap` is the fails-without-the-fix guard
+  for the strict bounds; `/range-tree/date-only-matches-brute-force` includes a
+  deterministic cross-zone case (UTC all-day event, +14:00 timed event, +05:00
+  query) that the instant-based stop used to skip, plus churn over DATE_ONLY and
+  mixed trees in a non-UTC zone. The churn's mixed generator keeps timed ranges
+  within one local day so a timed range never shares its date-stamp key with a
+  whole-day DATE_ONLY range; ranges that compare equal share a node, which is
+  only sound when they are interchangeable.

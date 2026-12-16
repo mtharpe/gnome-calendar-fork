@@ -163,6 +163,28 @@ gcal_conference_store_init (GcalConferenceStore *self)
   self->models = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_object_unref);
 }
 
+/* A database may hold triggers, views or virtual tables. Keep the schema
+ * untrusted so opening one cannot run code that escapes the store, and turn
+ * on defensive mode so ordinary SQL cannot rewrite the schema. */
+static gboolean
+harden_handle (sqlite3 *db)
+{
+  sqlite3_stmt *stmt = NULL;
+  int enabled = 0;
+  gboolean hardened = FALSE;
+
+  if (sqlite3_db_config (db, SQLITE_DBCONFIG_DEFENSIVE, 1, &enabled) != SQLITE_OK || !enabled)
+    return FALSE;
+  if (sqlite3_exec (db, "PRAGMA trusted_schema=OFF", NULL, NULL, NULL) != SQLITE_OK)
+    return FALSE;
+  if (sqlite3_prepare_v2 (db, "PRAGMA trusted_schema", -1, &stmt, NULL) != SQLITE_OK)
+    return FALSE;
+  if (sqlite3_step (stmt) == SQLITE_ROW)
+    hardened = sqlite3_column_int (stmt, 0) == 0;
+  sqlite3_finalize (stmt);
+  return hardened;
+}
+
 /* Preserve a coherent SQLite snapshot before older binaries are fenced out.
  * Never overwrite or follow a backup leaf. Restoring this snapshot after a
  * remote split has started would lose real future UIDs/rooms and is unsafe. */
@@ -184,6 +206,7 @@ backup_schema4 (GcalConferenceStore *self, const char *path, GError **error)
     statbuf.st_uid == geteuid () && fchmod (fd, 0600) == 0;
   sqlite3 *backup_db = NULL;
   if (success) success = sqlite3_open_v2 (backup_path, &backup_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK;
+  if (success) success = harden_handle (backup_db);
   if (success)
     {
       sqlite3_backup *backup = sqlite3_backup_init (backup_db, "main", self->db, "main");
@@ -233,6 +256,8 @@ gcal_conference_store_new (GFile   *database,
   physical_parent = realpath (parent, NULL);
   if (!physical_parent)
     goto invalid;
+  if (!gcal_conference_check_private_parent (physical_parent, error))
+    return NULL;
   basename = g_path_get_basename (path);
   g_free (path);
   path = g_build_filename (physical_parent, basename, NULL);
@@ -248,6 +273,8 @@ gcal_conference_store_new (GFile   *database,
   close (fd);
   self = g_object_new (GCAL_TYPE_CONFERENCE_STORE, NULL);
   if (sqlite3_open_v2 (path, &self->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK)
+    goto invalid;
+  if (!harden_handle (self->db))
     goto invalid;
   sqlite3_busy_timeout (self->db, 3000);
   stmt = prepare (self, "PRAGMA user_version", error);
@@ -700,6 +727,8 @@ commit:
   if (sqlite3_exec (self->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) { storage_error (error); goto rollback; }
   op->version++;
   gcal_conference_operation_notify_state (op);
+  if (!op->preserve_ownership)
+    g_signal_emit (self, changed_signal, 0);
   return TRUE;
 rollback:
   sqlite3_exec (self->db, "ROLLBACK", NULL, NULL, NULL);
@@ -1062,7 +1091,7 @@ gcal_conference_store_list_owned (GcalConferenceStore *self, GError **error)
       owned->resource = gcal_conference_resource_deserialize (value, error);
       if (!owned->resource) return NULL;
       GcalConferenceOperation *origin = owned->operation_uuid ? g_hash_table_lookup (operations, owned->operation_uuid) : NULL;
-      if (!origin) return NULL;
+      if (!origin) { if (!error || !*error) storage_error (error); return NULL; }
       owned->account_key = g_strdup (origin->account_key);
       g_ptr_array_add (records, g_steal_pointer (&owned));
     }
@@ -1090,7 +1119,7 @@ gcal_conference_store_owned_matches (GcalConferenceStore *self, GcalConferenceOp
       return FALSE;
     }
   g_autoptr (GcalConferenceOperation) origin = gcal_conference_store_load_operation (self, op->ownership_uuid, error);
-  if (!origin) return FALSE;
+  if (!origin) { if (!error || !*error) storage_error (error); return FALSE; }
   if (!op->account_key || g_strcmp0 (origin->account_key, op->account_key))
     {
       g_set_error_literal (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT, "Recorded meeting account changed");
@@ -1196,18 +1225,19 @@ split_future_resource_independent (GcalConferenceStore *self, GcalConferenceOper
 {
   if (!op->resource) return TRUE;
   if (split_remote_identity_equal (op->resource, op->previous_resource)) return split_store_conflict (error);
-  g_autoptr (sqlite3_stmt) stmt = prepare (self, "SELECT source_uid,event_uid,operation_uuid,payload FROM ownership WHERE rid=''", error);
+  g_autoptr (sqlite3_stmt) stmt = prepare (self, "SELECT source_uid,event_uid,rid,operation_uuid,payload FROM ownership", error);
   if (!stmt) return FALSE;
   int status;
   while ((status = sqlite3_step (stmt)) == SQLITE_ROW)
     {
-      g_autoptr (GVariant) value = g_variant_parse (G_VARIANT_TYPE ("(sssssssu)"), (const char *) sqlite3_column_text (stmt, 3), NULL, NULL, NULL);
+      g_autoptr (GVariant) value = g_variant_parse (G_VARIANT_TYPE ("(sssssssu)"), (const char *) sqlite3_column_text (stmt, 4), NULL, NULL, NULL);
       if (!value) { storage_error (error); return FALSE; }
       g_autoptr (GcalConferenceResource) owned = gcal_conference_resource_deserialize (value, error);
       if (!owned) return FALSE;
       gboolean same_receipt = !g_strcmp0 ((const char *) sqlite3_column_text (stmt, 0), op->source_uid) &&
         !g_strcmp0 ((const char *) sqlite3_column_text (stmt, 1), op->saved_event_uid) &&
-        !g_strcmp0 ((const char *) sqlite3_column_text (stmt, 2), op->uuid);
+        !g_strcmp0 ((const char *) sqlite3_column_text (stmt, 2), "") &&
+        !g_strcmp0 ((const char *) sqlite3_column_text (stmt, 3), op->uuid);
       /* Connection aliases and rotated public passwords do not create a new
        * remote room. Only this parent's own receipt is not another owner. */
       if (!same_receipt && split_remote_identity_equal (op->resource, owned)) return split_store_conflict (error);

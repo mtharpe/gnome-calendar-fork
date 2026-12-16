@@ -33,6 +33,7 @@ struct _GcalFadingLabel
   char *text;
 
   gfloat align;
+  gboolean strikethrough;
 };
 
 G_DEFINE_FINAL_TYPE (GcalFadingLabel, gcal_fading_label, GTK_TYPE_WIDGET)
@@ -381,4 +382,32 @@ gcal_fading_label_set_align (GcalFadingLabel *self,
   gtk_widget_queue_draw (GTK_WIDGET (self));
 
   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_ALIGN]);
+}
+
+void
+gcal_fading_label_set_strikethrough (GcalFadingLabel *self,
+                                     gboolean         strikethrough)
+{
+  g_return_if_fail (GCAL_IS_FADING_LABEL (self));
+
+  strikethrough = !!strikethrough;
+  if (self->strikethrough == strikethrough)
+    return;
+
+  self->strikethrough = strikethrough;
+
+  if (strikethrough)
+    {
+      g_autoptr (PangoAttrList) attrs = pango_attr_list_new ();
+      pango_attr_list_insert (attrs, pango_attr_strikethrough_new (TRUE));
+      pango_layout_set_attributes (self->layout, attrs);
+    }
+  else
+    {
+      pango_layout_set_attributes (self->layout, NULL);
+    }
+
+  self->cached_extents_valid = FALSE;
+  g_clear_pointer (&self->cached_text_node, gsk_render_node_unref);
+  gtk_widget_queue_draw (GTK_WIDGET (self));
 }

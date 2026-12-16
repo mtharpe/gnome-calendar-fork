@@ -90,12 +90,6 @@ G_DEFINE_TYPE_WITH_CODE (GcalDateChooser, gcal_date_chooser, ADW_TYPE_BIN,
 
 enum
 {
-  DAY_SELECTED,
-  LAST_SIGNAL
-};
-
-enum
-{
   PROP_0,
   PROP_SHOW_HEADING,
   PROP_SHOW_DAY_NAMES,
@@ -108,7 +102,6 @@ enum
   NUM_PROPERTIES = PROP_SPLIT_MONTH_YEAR + 1,
 };
 
-static guint signals[LAST_SIGNAL] = { 0, };
 static GParamSpec *properties[NUM_PROPERTIES] = { NULL, };
 
 static const guint month_length[2][13] =
@@ -431,7 +424,7 @@ calendar_init_month_display (GcalDateChooser *self)
   for (int i = 0; i < 12; i++)
     {
       gtk_string_list_append (month_list, gcal_util_get_month_name (i));
-      gtk_string_list_take (combined_list, combine_month_year (self, max_year, i));
+      gtk_string_list_take (combined_list, combine_month_year (self, max_year, i + 1));
     }
 
   gcal_multi_choice_set_string_list (GCAL_MULTI_CHOICE (self->month_choice), month_list);
@@ -527,9 +520,6 @@ update_event_indicators (GcalDateChooser *self)
         {
           g_autoptr (GcalEvent) event = g_list_model_get_item (events, i);
 
-          if (!event)
-            continue;
-
           gcal_range_tree_add_range (events_at_range, gcal_event_get_range (event), event);
         }
     }
@@ -615,18 +605,16 @@ gcal_date_chooser_set_date (GcalView  *view,
                             GDateTime *date)
 {
   GcalDateChooser *self = GCAL_DATE_CHOOSER (view);
-  gint y1, m1, d1, y2, m2, d2;
+  gint y1, m1, y2, m2, d2;
 
-  g_object_freeze_notify (G_OBJECT (self));
-
-  g_date_time_get_ymd (self->date, &y1, &m1, &d1);
+  g_date_time_get_ymd (self->date, &y1, &m1, NULL);
   g_date_time_get_ymd (date, &y2, &m2, &d2);
 
-  g_set_date_time (&self->date, date);
+  if (!g_set_date_time (&self->date, date))
+    return;
 
-  if (y1 != y2 || m1 != m2 || d1 != d2)
-    gcal_multi_choice_set_value (GCAL_MULTI_CHOICE (self->combined_choice),
-                                 encode_combined_choice_value (y2, m2, d2));
+  gcal_multi_choice_set_value (GCAL_MULTI_CHOICE (self->combined_choice),
+                               encode_combined_choice_value (y2, m2, d2));
 
   if (y1 != y2 || m1 != m2)
     {
@@ -636,14 +624,8 @@ gcal_date_chooser_set_date (GcalView  *view,
       gcal_timeline_subscriber_range_changed (GCAL_TIMELINE_SUBSCRIBER (self));
     }
 
-  if (y1 != y2 || m1 != m2 || d1 != d2)
-    {
-      calendar_update_selected_day (self);
-      g_signal_emit (self, signals[DAY_SELECTED], 0);
-      g_object_notify (G_OBJECT (self), "active-date");
-    }
-
-  g_object_thaw_notify (G_OBJECT (self));
+  calendar_update_selected_day (self);
+  g_object_notify (G_OBJECT (self), "active-date");
 }
 
 static GDateTime*
@@ -733,9 +715,10 @@ gcal_gizmo_focus (GcalGizmo        *gizmo,
     {
       is_rtl = gtk_widget_get_direction (GTK_WIDGET (gizmo)) == GTK_TEXT_DIR_RTL;
       root = gtk_widget_get_root (GTK_WIDGET (gizmo));
-      focus_widget = gtk_root_get_focus (root);
+      focus_widget = root ? gtk_root_get_focus (root) : NULL;
 
-      g_assert (GCAL_IS_DATE_CHOOSER_DAY (focus_widget));
+      if (!GCAL_IS_DATE_CHOOSER_DAY (focus_widget))
+        return FALSE;
 
       if (direction == (is_rtl ? GTK_DIR_LEFT : GTK_DIR_RIGHT))
         new_focus = gtk_widget_get_next_sibling (focus_widget);
@@ -977,10 +960,6 @@ gcal_date_chooser_finalize (GObject *object)
 {
   GcalDateChooser *self = GCAL_DATE_CHOOSER (object);
 
-  g_clear_handle_id (&self->update_indicators_idle_id, g_source_remove);
-
-  g_clear_object (&self->model_signal_group);
-
   g_clear_pointer (&self->date, g_date_time_unref);
 
   G_OBJECT_CLASS (gcal_date_chooser_parent_class)->finalize (object);
@@ -991,6 +970,8 @@ gcal_date_chooser_dispose (GObject *object)
 {
   GcalDateChooser *self = GCAL_DATE_CHOOSER (object);
 
+  g_clear_handle_id (&self->update_indicators_idle_id, g_source_remove);
+  g_clear_object (&self->model_signal_group);
   g_clear_weak_pointer (&self->selected_day_widget);
   g_clear_weak_pointer (&self->selected_week_widget);
 
@@ -1056,14 +1037,6 @@ gcal_date_chooser_class_init (GcalDateChooserClass *class)
 
   g_object_class_override_property (object_class, PROP_DATE, "active-date");
   g_object_class_override_property (object_class, PROP_TIME_DIRECTION, "time-direction");
-
-  signals[DAY_SELECTED] = g_signal_new ("day-selected",
-                                        G_OBJECT_CLASS_TYPE (object_class),
-                                        G_SIGNAL_RUN_FIRST,
-                                        0,
-                                        NULL, NULL,
-                                        NULL,
-                                        G_TYPE_NONE, 0);
 
   gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/calendar/ui/common/gcal-date-chooser.ui");
 

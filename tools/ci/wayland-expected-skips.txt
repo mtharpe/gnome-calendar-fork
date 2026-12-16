@@ -1,2 +1,2 @@
-# Tests allowed to SKIP in the wayland-popover job (.github/workflows/tests.yml).
+# Tests allowed to SKIP in the wayland-tests job (.circleci/config.yml).
 # Empty: no skips are allowed there.

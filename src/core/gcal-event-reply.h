@@ -27,24 +27,16 @@ typedef enum
   GCAL_REPLY_SCOPE_ALL,
 } GcalReplyScope;
 
-/* Whether saving the user's PARTSTAT on @calendar reaches the organizer. Replies
- * are delivered by the save itself; nothing calls e_cal_client_send_objects.
- * FALSE for "ews" and "microsoft365" (the calendar source's or its
- * collection's backend): they report CREATE_MESSAGES too, but send a meeting
- * response only from e_cal_client_receive_objects, never on save.
- * Otherwise TRUE when either:
+/* Whether saving or delivering the user's PARTSTAT on @calendar reaches the
+ * organizer.
+ * TRUE when either:
  *  - the calendar is under a "google" collection
  *    (gcal_calendar_dup_collection_backend): Google CalDAV schedules the
- *    reply server-side when the attendee's PARTSTAT changes. This doesn't
- *    depend on the source's ESourceWebdav:calendar-auto-schedule: EDS 3.62
- *    marks SCHEDULE-AGENT=CLIENT only when it saves without
- *    overwrite_existing, i.e. on create (e-cal-backend-caldav.c:1747-1773,
- *    ecb_caldav_save_component_sync), while a reply is a modify, which passes
- *    overwrite_existing = TRUE (e-cal-meta-backend.c:2033). Whether Google
- *    e-mails an external organizer is still pending a live check;
- *  - the opened ECalClient reports E_CAL_STATIC_CAPABILITY_CREATE_MESSAGES.
- *    EDS CalDAV reports it only when the server schedules on save
- *    (auto-schedule with save-schedules).
+ *    reply server-side when the attendee's PARTSTAT changes;
+ *  - the opened ECalClient reports E_CAL_STATIC_CAPABILITY_CREATE_MESSAGES:
+ *    CalDAV servers schedule on save (modify_object), while "ews" and
+ *    "microsoft365" backends deliver an iTIP METHOD:REPLY via
+ *    e_cal_client_receive_objects (GCAL_CALENDAR_WRITE_RECEIVE_REPLY).
  * Local, ICS-file and generic CalDAV calendars without scheduling are FALSE.
  * Tests force the capability by wrapping e_client_check_capability. */
 gboolean gcal_calendar_can_deliver_replies (GcalCalendar *calendar);
@@ -79,13 +71,16 @@ gboolean gcal_event_reply_is_pending (GcalEvent *event, const gchar * const *my_
 gboolean gcal_event_has_my_attendee (GcalEvent *event, const gchar * const *my_addresses);
 
 /* TRUE when @event belongs to a calendar and the user's ATTENDEE entry is
- * DECLINED and the invitation is settled: it doesn't still ask for a reply
- * (RSVP=TRUE, so a DECLINED that carries RSVP isn't an answer yet), and the
- * user isn't the organizer (an organizer's own attendee row says nothing about
- * replying). FALSE when the user isn't an attendee, and for a calendar-less
- * event, whose identity cannot be resolved. An empty or NULL @my_addresses
- * matches nobody. */
+ * DECLINED, and the user isn't the organizer (an organizer's own attendee row
+ * says nothing about replying). Server-preserved RSVP=TRUE parameters (e.g.
+ * Google CalDAV) do not override an explicit PARTSTAT=DECLINED. FALSE when the
+ * user isn't an attendee, and for a calendar-less event, whose identity cannot
+ * be resolved. An empty or NULL @my_addresses matches nobody. */
 gboolean gcal_event_is_declined (GcalEvent *event, const gchar * const *my_addresses);
+
+/* TRUE when @event is an active (non-cancelled) invitation that the user can
+ * reply to and has not yet answered (PARTSTAT=NEEDS-ACTION or omitted). */
+gboolean gcal_event_is_unanswered_invitation (GcalEvent *event, const gchar * const *my_addresses);
 
 /* Saves @reply (ACCEPTED, TENTATIVE or DECLINED) as the PARTSTAT of the user's
  * ATTENDEE entries, with RSVP=FALSE, through the manager's write backend. Only

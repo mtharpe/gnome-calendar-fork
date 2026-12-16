@@ -383,6 +383,70 @@ unknown_create_can_be_cancelled (Fixture *f, gconstpointer unused)
   g_assert_cmpuint (gcal_test_conference_provider_get_calls (f->provider), ==, 1);
   g_assert_cmpuint (gcal_test_calendar_transport.creates, ==, 0);
 }
+/* A cancelled unknown create whose provider can look for the meeting looks
+ * first: a meeting it finds is removed, not forgotten as an orphan. */
+static void
+unknown_create_cancel_removes_found_meeting (Fixture *f, gconstpointer unused)
+{
+  GcalConferenceChoice choice = { GCAL_CONFERENCE_CHOICE_CONNECTION, (char *) gcal_conference_connection_get_uuid (f->connection), FALSE };
+  g_autoptr (GAsyncResult) result = NULL;
+  g_autoptr (GcalConferenceOperation) op = NULL;
+  GAsyncResult *pending = NULL;
+  gcal_test_conference_provider_set_capabilities (f->provider, GCAL_CONFERENCE_CAPABILITY_CREATE | GCAL_CONFERENCE_CAPABILITY_DELETE | GCAL_CONFERENCE_CAPABILITY_RECONCILE_CREATE);
+  gcal_test_conference_provider_delay_create (f->provider);
+  gcal_conference_manager_save_async (f->manager, NULL, f->event, f->target, &choice, GCAL_RECURRENCE_MOD_THIS_ONLY, NULL, completed, &pending);
+  gcal_test_conference_provider_complete_create (f->provider, FALSE);
+  result = await_result (&pending);
+  op = gcal_conference_manager_save_finish (f->manager, result, NULL);
+  g_assert_cmpint (op->state, ==, GCAL_CONFERENCE_OPERATION_CREATE_UNKNOWN);
+  g_clear_object (&result);
+
+  gcal_conference_manager_cancel_operation_async (f->manager, op->uuid, NULL, completed, &pending);
+  result = await_result (&pending);
+  g_assert_true (gcal_conference_manager_retry_finish (f->manager, result, NULL));
+  g_assert_cmpint (op->state, ==, GCAL_CONFERENCE_OPERATION_DONE);
+  g_autoptr (GcalConferenceRequest) asked = gcal_test_conference_provider_dup_reconcile_request (f->provider);
+  g_assert_nonnull (asked);
+  g_assert_cmpstr (asked->operation_uuid, ==, op->uuid);
+  g_assert_cmpuint (gcal_test_conference_provider_get_deletes (f->provider), ==, 1);
+  g_assert_cmpuint (gcal_test_calendar_transport.creates, ==, 0);
+  g_assert_cmpuint (g_list_model_get_n_items (gcal_conference_manager_get_pending_operations (f->manager)), ==, 0);
+}
+
+/* When the look itself fails the outcome stays unknown: nothing is deleted and
+ * the operation stays pending instead of being forgotten. */
+static void
+unknown_create_cancel_keeps_unresolved_lookup (Fixture *f, gconstpointer unused)
+{
+  GcalConferenceChoice choice = { GCAL_CONFERENCE_CHOICE_CONNECTION, (char *) gcal_conference_connection_get_uuid (f->connection), FALSE };
+  g_autoptr (GAsyncResult) result = NULL;
+  g_autoptr (GcalConferenceOperation) op = NULL;
+  GAsyncResult *pending = NULL;
+  gcal_test_conference_provider_set_capabilities (f->provider, GCAL_CONFERENCE_CAPABILITY_CREATE | GCAL_CONFERENCE_CAPABILITY_DELETE | GCAL_CONFERENCE_CAPABILITY_RECONCILE_CREATE);
+  gcal_test_conference_provider_delay_create (f->provider);
+  gcal_conference_manager_save_async (f->manager, NULL, f->event, f->target, &choice, GCAL_RECURRENCE_MOD_THIS_ONLY, NULL, completed, &pending);
+  gcal_test_conference_provider_complete_create (f->provider, FALSE);
+  result = await_result (&pending);
+  op = gcal_conference_manager_save_finish (f->manager, result, NULL);
+  g_clear_object (&result);
+
+  gcal_test_conference_provider_fail_reconcile_once_with_refusal (f->provider, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE, GCAL_CONFERENCE_REFUSAL_NONE);
+  gcal_conference_manager_cancel_operation_async (f->manager, op->uuid, NULL, completed, &pending);
+  result = await_result (&pending);
+  g_assert_true (gcal_conference_manager_retry_finish (f->manager, result, NULL));
+  g_assert_cmpint (op->state, ==, GCAL_CONFERENCE_OPERATION_NEEDS_ATTENTION);
+  g_assert_cmpuint (gcal_test_conference_provider_get_deletes (f->provider), ==, 0);
+  g_assert_cmpuint (g_list_model_get_n_items (gcal_conference_manager_get_pending_operations (f->manager)), ==, 1);
+  g_clear_object (&result);
+
+  /* Asked again, the provider finds the meeting and it is removed. */
+  gcal_conference_manager_retry_async (f->manager, op->uuid, NULL, completed, &pending);
+  result = await_result (&pending);
+  g_assert_true (gcal_conference_manager_retry_finish (f->manager, result, NULL));
+  g_assert_cmpint (op->state, ==, GCAL_CONFERENCE_OPERATION_DONE);
+  g_assert_cmpuint (gcal_test_conference_provider_get_deletes (f->provider), ==, 1);
+}
+
 static void
 journal_failure_prevents_next_side_effect (Fixture *f, gconstpointer unused)
 {
@@ -3189,10 +3253,238 @@ single_event_removal (Fixture *f, gconstpointer data)
   g_assert_null (owned);
 }
 
+static void
+cancel_ready_keep_preserves_active_meeting (Fixture *f, gconstpointer unused)
+{
+  g_autoptr (GcalConferenceOperation) seed = seed_owned (f);
+  g_autoptr (GcalConferenceOperation) op = gcal_conference_operation_new ();
+  op->source_uid = g_strdup ("source");
+  op->target_uid = g_strdup ("source");
+  op->event_uid = g_strdup ("requested-event@example.org");
+  op->recurrence_id = g_strdup ("");
+  op->account_key = g_strdup ("goa:work");
+  op->connection_uuid = g_strdup (gcal_conference_connection_get_uuid (f->connection));
+  op->previous_resource = gcal_conference_resource_copy (seed->resource);
+  op->resource = gcal_conference_resource_copy (seed->resource);
+  op->state = GCAL_CONFERENCE_OPERATION_REMOTE_READY;
+  op->cancel_requested = TRUE;
+  op->calendar_committed = FALSE;
+  g_assert_true (gcal_conference_store_save_operation (f->store, op, NULL));
+  g_clear_object (&f->manager);
+  f->manager = gcal_conference_manager_new (f->store, f->calendar_manager, G_LIST_MODEL (f->sources), NULL);
+  gcal_conference_manager_add_provider (f->manager, f->provider);
+  GAsyncResult *pending = NULL;
+  gcal_conference_manager_recover_async (f->manager, NULL, completed, &pending);
+  g_autoptr (GAsyncResult) result = await_result (&pending);
+  g_autoptr (GError) error = NULL;
+  g_assert_true (gcal_conference_manager_recover_finish (f->manager, result, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (gcal_test_conference_provider_get_deletes (f->provider), ==, 0);
+  g_assert_cmpuint (g_list_model_get_n_items (gcal_conference_manager_get_pending_operations (f->manager)), ==, 0);
+}
+
+static void
+save_conflict_on_replace_external_and_running_overlap (Fixture *f, gconstpointer unused)
+{
+  GcalConferenceChoice first = { GCAL_CONFERENCE_CHOICE_CONNECTION, (char *) gcal_conference_connection_get_uuid (f->connection), FALSE };
+  GcalConferenceChoice different_replace = { GCAL_CONFERENCE_CHOICE_CONNECTION, (char *) gcal_conference_connection_get_uuid (f->connection), TRUE };
+  GAsyncResult *pending1 = NULL, *pending2 = NULL, *pending_rm = NULL;
+  g_autoptr (GError) error = NULL;
+  gcal_test_conference_provider_delay_create (f->provider);
+  gcal_conference_manager_save_async (f->manager, NULL, f->event, f->target, &first, GCAL_RECURRENCE_MOD_THIS_ONLY, NULL, completed, &pending1);
+  drain ();
+  gcal_conference_manager_save_async (f->manager, NULL, f->event, f->target, &different_replace, GCAL_RECURRENCE_MOD_THIS_ONLY, NULL, completed, &pending2);
+  g_autoptr (GAsyncResult) res2 = await_result (&pending2);
+  g_assert_null (gcal_conference_manager_save_finish (f->manager, res2, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT);
+  g_clear_error (&error);
+  gcal_conference_manager_remove_async (f->manager, f->event, GCAL_RECURRENCE_MOD_ALL, NULL, completed, &pending_rm);
+  g_autoptr (GAsyncResult) res_rm = await_result (&pending_rm);
+  g_assert_false (gcal_conference_manager_remove_finish (f->manager, res_rm, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT);
+  g_clear_error (&error);
+  gcal_test_conference_provider_complete_create (f->provider, TRUE);
+  drain ();
+  gcal_test_calendar_complete_create ("requested-event@example.org");
+  g_autoptr (GAsyncResult) res1 = await_result (&pending1);
+  g_autoptr (GcalConferenceOperation) op = gcal_conference_manager_save_finish (f->manager, res1, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (op);
+}
+
+static void
+cancelled_resolve_calls_fail_before_mutation (Fixture *f, gconstpointer unused)
+{
+  g_autoptr (GCancellable) cancel = g_cancellable_new ();
+  g_cancellable_cancel (cancel);
+  GAsyncResult *pending = NULL;
+  g_autoptr (GError) error = NULL;
+  gcal_conference_manager_resolve_split_async (f->manager, "nonexistent", GCAL_CONFERENCE_SPLIT_UNDO, cancel, completed, &pending);
+  g_autoptr (GAsyncResult) res1 = await_result (&pending);
+  g_assert_false (gcal_conference_manager_resolve_split_finish (f->manager, res1, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error (&error);
+  gcal_conference_manager_resolve_outcome_async (f->manager, "nonexistent", GCAL_CONFERENCE_OUTCOME_NOT_APPLIED, cancel, completed, &pending);
+  g_autoptr (GAsyncResult) res2 = await_result (&pending);
+  g_assert_false (gcal_conference_manager_resolve_outcome_finish (f->manager, res2, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+}
+
+static GVariant *
+split_action_fixture (const char *skip, gboolean string_kind)
+{
+  GVariantBuilder action;
+  g_variant_builder_init (&action, G_VARIANT_TYPE_VARDICT);
+  if (g_strcmp0 (skip, "branch")) g_variant_builder_add (&action, "{sv}", "branch", g_variant_new_string ("future"));
+  if (g_strcmp0 (skip, "kind"))
+    g_variant_builder_add (&action, "{sv}", "kind",
+                           string_kind ? g_variant_new_string ("create") : g_variant_new_uint32 (GCAL_CALENDAR_WRITE_CREATE));
+  if (g_strcmp0 (skip, "mod")) g_variant_builder_add (&action, "{sv}", "mod", g_variant_new_uint32 (GCAL_RECURRENCE_MOD_THIS_ONLY));
+  if (g_strcmp0 (skip, "uid")) g_variant_builder_add (&action, "{sv}", "uid", g_variant_new_string ("future-plan@example.org"));
+  if (g_strcmp0 (skip, "rid")) g_variant_builder_add (&action, "{sv}", "rid", g_variant_new_string ("20261126T150000Z"));
+  if (g_strcmp0 (skip, "before_ics"))
+    g_variant_builder_add (&action, "{sv}", "before_ics", g_variant_new_string ("BEGIN:VEVENT\r\nUID:event@example.org\r\nEND:VEVENT\r\n"));
+  if (g_strcmp0 (skip, "desired_ics"))
+    g_variant_builder_add (&action, "{sv}", "desired_ics", g_variant_new_string ("BEGIN:VEVENT\r\nUID:future-plan@example.org\r\nEND:VEVENT\r\n"));
+  if (g_strcmp0 (skip, "calendar_bound")) g_variant_builder_add (&action, "{sv}", "calendar_bound", g_variant_new_boolean (TRUE));
+  return g_variant_ref_sink (g_variant_builder_end (&action));
+}
+
+static void
+split_action_parses_valid (void)
+{
+  g_autoptr (GVariant) action = split_action_fixture (NULL, FALSE);
+  g_autoptr (GError) error = NULL;
+  GcalConferenceSplitAction parsed;
+  g_assert_true (gcal_conference_split_action_parse (action, &parsed, &error));
+  g_assert_no_error (error);
+  g_assert_cmpstr (parsed.branch, ==, "future");
+  g_assert_cmpuint (parsed.kind, ==, GCAL_CALENDAR_WRITE_CREATE);
+  g_assert_cmpuint (parsed.mod, ==, GCAL_RECURRENCE_MOD_THIS_ONLY);
+  g_assert_cmpstr (parsed.uid, ==, "future-plan@example.org");
+  g_assert_cmpstr (parsed.rid, ==, "20261126T150000Z");
+  g_assert_cmpstr (parsed.before_ics, ==, "BEGIN:VEVENT\r\nUID:event@example.org\r\nEND:VEVENT\r\n");
+  g_assert_cmpstr (parsed.desired_ics, ==, "BEGIN:VEVENT\r\nUID:future-plan@example.org\r\nEND:VEVENT\r\n");
+  g_assert_true (parsed.calendar_bound);
+}
+
+static void
+split_action_rejects_missing_key (void)
+{
+  const char *keys[] = { "branch", "kind", "mod", "uid", "rid", "before_ics", "desired_ics", "calendar_bound" };
+  for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
+    {
+      g_autoptr (GVariant) action = split_action_fixture (keys[i], FALSE);
+      g_autoptr (GError) error = NULL;
+      GcalConferenceSplitAction parsed;
+      g_assert_false (gcal_conference_split_action_parse (action, &parsed, &error));
+      g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
+      g_assert_null (parsed.branch);
+      g_assert_null (parsed.rid);
+    }
+}
+
+static void
+split_action_rejects_wrong_type (void)
+{
+  g_autoptr (GVariant) action = split_action_fixture (NULL, TRUE);
+  g_autoptr (GError) error = NULL;
+  GcalConferenceSplitAction parsed;
+  g_assert_false (gcal_conference_split_action_parse (action, &parsed, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
+  g_assert_null (parsed.rid);
+}
+
+/* A dictionary of exactly eight keys, with @kind as the "kind" value and
+ * @uid_key spelled in place of "uid" (to build an unknown-key case). */
+static GVariant *
+split_action_eight_keys (GVariant   *kind,
+                         const char *uid_key)
+{
+  GVariantBuilder action;
+  g_variant_builder_init (&action, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_add (&action, "{sv}", "branch", g_variant_new_string ("future"));
+  g_variant_builder_add (&action, "{sv}", "kind", kind);
+  g_variant_builder_add (&action, "{sv}", "mod", g_variant_new_uint32 (GCAL_RECURRENCE_MOD_THIS_ONLY));
+  g_variant_builder_add (&action, "{sv}", uid_key, g_variant_new_string ("future-plan@example.org"));
+  g_variant_builder_add (&action, "{sv}", "rid", g_variant_new_string ("20261126T150000Z"));
+  g_variant_builder_add (&action, "{sv}", "before_ics", g_variant_new_string ("BEGIN:VEVENT\r\nUID:event@example.org\r\nEND:VEVENT\r\n"));
+  g_variant_builder_add (&action, "{sv}", "desired_ics", g_variant_new_string ("BEGIN:VEVENT\r\nUID:future-plan@example.org\r\nEND:VEVENT\r\n"));
+  g_variant_builder_add (&action, "{sv}", "calendar_bound", g_variant_new_boolean (TRUE));
+  return g_variant_ref_sink (g_variant_builder_end (&action));
+}
+
+static void
+assert_split_action_zeroed (const GcalConferenceSplitAction *parsed)
+{
+  g_assert_null (parsed->branch);
+  g_assert_null (parsed->uid);
+  g_assert_null (parsed->rid);
+  g_assert_null (parsed->before_ics);
+  g_assert_null (parsed->desired_ics);
+  g_assert_cmpuint (parsed->kind, ==, 0);
+  g_assert_cmpuint (parsed->mod, ==, 0);
+  g_assert_false (parsed->calendar_bound);
+}
+
+/* All eight keys, but "kind" carries a string instead of a uint32. "branch"
+ * was filled before that lookup failed; a caller must still see zeros. */
+static void
+split_action_rejects_partial_fill_on_wrong_type (void)
+{
+  g_autoptr (GVariant) action = split_action_eight_keys (g_variant_new_string ("create"), "uid");
+  GcalConferenceSplitAction parsed = { 0 };
+  g_autoptr (GError) error = NULL;
+
+  g_assert_false (gcal_conference_split_action_parse (action, &parsed, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
+  assert_split_action_zeroed (&parsed);
+}
+
+/* Eight children, but "uid" is misspelled: "branch", "kind" and "mod" are
+ * filled before the missing lookup fails, and must be zeroed again. */
+static void
+split_action_rejects_partial_fill_on_unknown_key (void)
+{
+  g_autoptr (GVariant) action = split_action_eight_keys (g_variant_new_uint32 (GCAL_CALENDAR_WRITE_CREATE), "not-uid");
+  GcalConferenceSplitAction parsed = { 0 };
+  g_autoptr (GError) error = NULL;
+
+  g_assert_false (gcal_conference_split_action_parse (action, &parsed, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
+  assert_split_action_zeroed (&parsed);
+}
+
+/* All eight keys parse, then the kind range check fails: every field was
+ * filled and must be zeroed again. */
+static void
+split_action_rejects_partial_fill_on_kind_range (void)
+{
+  g_autoptr (GVariant) action = split_action_eight_keys (g_variant_new_uint32 (GCAL_CALENDAR_WRITE_REMOVE + 1), "uid");
+  GcalConferenceSplitAction parsed = { 0 };
+  g_autoptr (GError) error = NULL;
+
+  g_assert_false (gcal_conference_split_action_parse (action, &parsed, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
+  assert_split_action_zeroed (&parsed);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add_func ("/conference-operation/split-action/parse-valid", split_action_parses_valid);
+  g_test_add_func ("/conference-operation/split-action/parse-missing-key", split_action_rejects_missing_key);
+  g_test_add_func ("/conference-operation/split-action/parse-wrong-type", split_action_rejects_wrong_type);
+  g_test_add_func ("/conference-operation/split-action/parse-partial-fill-wrong-type",
+                   split_action_rejects_partial_fill_on_wrong_type);
+  g_test_add_func ("/conference-operation/split-action/parse-partial-fill-unknown-key",
+                   split_action_rejects_partial_fill_on_unknown_key);
+  g_test_add_func ("/conference-operation/split-action/parse-partial-fill-kind-range",
+                   split_action_rejects_partial_fill_on_kind_range);
+  g_test_add ("/conference-operation/cancel-ready-keep-preserves-active", Fixture, NULL, setup, cancel_ready_keep_preserves_active_meeting, teardown);
+  g_test_add ("/conference-operation/save-conflict-replace-external-and-overlap", Fixture, NULL, setup, save_conflict_on_replace_external_and_running_overlap, teardown);
+  g_test_add ("/conference-operation/cancelled-resolve-before-mutation", Fixture, NULL, setup, cancelled_resolve_calls_fail_before_mutation, teardown);
   g_test_add ("/conference-operation/generated-occurrence-native-rechecks", Fixture, NULL, setup, generated_occurrence_edit_checks_authoritative_master, teardown);
   g_test_add ("/conference-operation/generated-occurrence-concurrent-master", Fixture, GINT_TO_POINTER (TRUE), setup, generated_occurrence_edit_checks_authoritative_master, teardown);
   g_test_add_func ("/conference-journal/reopen-every-transition", journal_survives_each_transition);
@@ -3205,6 +3497,8 @@ main (int argc, char **argv)
   g_test_add ("/conference-operation/late-cancel", Fixture, NULL, setup, late_create_after_cancel_is_cleaned, teardown);
   g_test_add ("/conference-operation/unknown-create", Fixture, NULL, setup, unknown_create_is_not_retried, teardown);
   g_test_add ("/conference-operation/unknown-create-cancel", Fixture, NULL, setup, unknown_create_can_be_cancelled, teardown);
+  g_test_add ("/conference-operation/unknown-create-cancel-removes-found", Fixture, NULL, setup, unknown_create_cancel_removes_found_meeting, teardown);
+  g_test_add ("/conference-operation/unknown-create-cancel-unresolved-lookup", Fixture, NULL, setup, unknown_create_cancel_keeps_unresolved_lookup, teardown);
   g_test_add ("/conference-operation/journal-barrier", Fixture, NULL, setup, journal_failure_prevents_next_side_effect, teardown);
   g_test_add ("/conference-operation/invited-join-only", Fixture, NULL, setup, invited_event_cannot_host, teardown);
   g_test_add ("/conference-operation/recover-lost-save", Fixture, NULL, setup, lost_save_reply_reconciles_exact_uid, teardown);

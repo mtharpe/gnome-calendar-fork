@@ -59,6 +59,11 @@ struct _GcalRangeTree
 
   GDestroyNotify      destroy_func;
   Node               *root;
+
+  /* Sticky: set once a DATE_ONLY range is inserted and never cleared. The
+   * pruned queries compare instants, while DATE_ONLY ranges are ordered by
+   * date stamps, so such a tree must be walked in full. */
+  gboolean            has_date_only;
 };
 
 G_DEFINE_BOXED_TYPE (GcalRangeTree, gcal_range_tree, gcal_range_tree_ref, gcal_range_tree_unref)
@@ -71,9 +76,21 @@ height (Node *n)
 }
 
 static inline void
-update_height (Node *n)
+update_node (Node *n)
 {
+  g_autoptr (GDateTime) max = NULL;
+
   n->height = MAX (height (n->left), height (n->right)) + 1;
+
+  max = gcal_range_get_end (n->range);
+
+  if (n->left && g_date_time_compare (n->left->max, max) > 0)
+    g_set_date_time (&max, n->left->max);
+
+  if (n->right && g_date_time_compare (n->right->max, max) > 0)
+    g_set_date_time (&max, n->right->max);
+
+  g_set_date_time (&n->max, max);
 }
 
 static inline guint32
@@ -125,6 +142,39 @@ destroy_tree (Node *n)
   node_free (n);
 }
 
+static gboolean
+check_invariants (Node *n)
+{
+  g_autoptr (GDateTime) expected_max = NULL;
+  gint32 left_height;
+  gint32 right_height;
+
+  if (!n)
+    return TRUE;
+
+  if (!check_invariants (n->left) || !check_invariants (n->right))
+    return FALSE;
+
+  left_height = height (n->left);
+  right_height = height (n->right);
+
+  if (n->height != MAX (left_height, right_height) + 1)
+    return FALSE;
+
+  if (ABS (left_height - right_height) > 1)
+    return FALSE;
+
+  expected_max = gcal_range_get_end (n->range);
+
+  if (n->left && g_date_time_compare (n->left->max, expected_max) > 0)
+    g_set_date_time (&expected_max, n->left->max);
+
+  if (n->right && g_date_time_compare (n->right->max, expected_max) > 0)
+    g_set_date_time (&expected_max, n->right->max);
+
+  return n->max && g_date_time_compare (n->max, expected_max) == 0;
+}
+
 /* AVL rotations */
 static Node*
 rotate_left (Node *n)
@@ -135,9 +185,9 @@ rotate_left (Node *n)
   n->right = tmp->left;
   tmp->left = n;
 
-  /* Update heights */
-  update_height (n);
-  update_height (tmp);
+  /* Update heights and subtree maxima */
+  update_node (n);
+  update_node (tmp);
 
   return tmp;
 }
@@ -151,9 +201,9 @@ rotate_right (Node *n)
   n->left = tmp->right;
   tmp->right = n;
 
-  /* Update heights */
-  update_height (n);
-  update_height (tmp);
+  /* Update heights and subtree maxima */
+  update_node (n);
+  update_node (tmp);
 
   return tmp;
 }
@@ -172,7 +222,7 @@ rebalance (Node *n)
 {
   gint32 node_balance;
 
-  update_height (n);
+  update_node (n);
 
   /* Rotate the tree */
   node_balance = balance (n);
@@ -201,7 +251,6 @@ insert (Node           *n,
         gpointer        data,
         GDestroyNotify  destroy_func)
 {
-  g_autoptr (GDateTime) range_end = NULL;
   gint result;
 
   if (!n)
@@ -215,12 +264,6 @@ insert (Node           *n,
     n->right = insert (n->right, range, data, destroy_func);
   else
     return hit_node (n, data);
-
-  range_end = gcal_range_get_end (range);
-
-  /* Update the current node's maximum subrange value */
-  if (!n->max || g_date_time_compare (range_end, n->max) > 0)
-    g_set_date_time (&n->max, range_end);
 
   return rebalance (n);
 }
@@ -252,8 +295,8 @@ delete_node (Node     *n,
 {
   Node *left, *right, *min;
 
-  n->hits--;
-  g_ptr_array_remove (n->data_array, data);
+  if (g_ptr_array_remove (n->data_array, data))
+    n->hits--;
 
   /* Only remove the node when the hit count reaches zero */
   if (n->hits > 0)
@@ -270,6 +313,8 @@ delete_node (Node     *n,
   min = find_minimum (right);
   min->right = delete_minimum (right);
   min->left = left;
+
+  update_node (min);
 
   return rebalance (min);
 }
@@ -359,6 +404,84 @@ traverse (Node                  *n,
   return GCAL_TRAVERSE_CONTINUE;
 }
 
+static gboolean
+traverse_overlapping_rec (Node                  *n,
+                          GDateTime             *query_start,
+                          GDateTime             *query_end,
+                          GcalRangeTraverseFunc  func,
+                          gpointer               user_data)
+{
+  g_autoptr (GDateTime) node_start = NULL;
+
+  if (!n)
+    return GCAL_TRAVERSE_CONTINUE;
+
+  /*
+   * The bounds are intentionally strict: a range whose end equals
+   * query_start (a zero-length range at exactly query_start) or whose start
+   * equals query_end still overlaps according to
+   * gcal_range_calculate_overlap(), so the boundary node must be visited and
+   * left to the gather function. Pruning is only an optimization.
+   *
+   * Compare whole seconds, the way gcal_range_calculate_overlap() does: it
+   * uses each range's unix-second timestamps, so sub-second components of a
+   * real query (such as g_date_time_new_now_local()) must not prune a range
+   * the overlap check still counts.
+   */
+  if (g_date_time_to_unix (n->max) < g_date_time_to_unix (query_start))
+    return GCAL_TRAVERSE_CONTINUE;
+
+  if (traverse_overlapping_rec (n->left, query_start, query_end, func, user_data))
+    return GCAL_TRAVERSE_STOP;
+
+  node_start = gcal_range_get_start (n->range);
+
+  /* In order: once a range starts after query_end, every later one does too. */
+  if (g_date_time_to_unix (node_start) > g_date_time_to_unix (query_end))
+    return GCAL_TRAVERSE_STOP;
+
+  if (run_traverse_func (n, func, user_data))
+    return GCAL_TRAVERSE_STOP;
+
+  if (traverse_overlapping_rec (n->right, query_start, query_end, func, user_data))
+    return GCAL_TRAVERSE_STOP;
+
+  return GCAL_TRAVERSE_CONTINUE;
+}
+
+/*
+ * Whether the pruned walk may be used for @query on @self. The pruned walk
+ * compares GDateTime instants, but gcal_range_calculate_overlap() and
+ * gcal_range_compare() order any pair involving a DATE_ONLY range by date
+ * stamps. The two only agree for a tree of DEFAULT ranges queried by a
+ * DEFAULT range, so every other combination falls back to the full walk.
+ */
+static gboolean
+can_prune_query (GcalRangeTree *self,
+                 GcalRange     *query)
+{
+  return !self->has_date_only &&
+         gcal_range_get_range_type (query) == GCAL_RANGE_DEFAULT;
+}
+
+static gboolean
+traverse_overlapping (GcalRangeTree         *self,
+                      GcalRange             *query,
+                      GcalRangeTraverseFunc  func,
+                      gpointer               user_data)
+{
+  g_autoptr (GDateTime) query_start = NULL;
+  g_autoptr (GDateTime) query_end = NULL;
+
+  if (!can_prune_query (self, query))
+    return traverse (self->root, G_IN_ORDER, func, user_data);
+
+  query_start = gcal_range_get_start (query);
+  query_end = gcal_range_get_end (query);
+
+  return traverse_overlapping_rec (self->root, query_start, query_end, func, user_data);
+}
+
 /* Internal traverse functions */
 static inline gboolean
 gather_all_data (GcalRange *range,
@@ -383,16 +506,18 @@ gather_data_at_range (GcalRange *range,
   struct {
     GcalRange *range;
     GPtrArray **array;
+    gboolean   prune;
   } *gather_data = user_data;
 
   overlap = gcal_range_calculate_overlap (range, gather_data->range, &position);
 
   if (overlap == GCAL_RANGE_NO_OVERLAP)
     {
-      if (position == GCAL_RANGE_BEFORE)
-        return GCAL_TRAVERSE_CONTINUE;
-      if (position == GCAL_RANGE_AFTER)
+      /* Position is only monotonic, and thus safe to stop on, when pruning.
+       * Otherwise a range after the query is skipped, never counted. */
+      if (position == GCAL_RANGE_AFTER && gather_data->prune)
         return GCAL_TRAVERSE_STOP;
+      return GCAL_TRAVERSE_CONTINUE;
     }
 
   if (!*gather_data->array)
@@ -413,17 +538,19 @@ count_entries_at_range (GcalRange *range,
 
   struct {
     GcalRange *range;
-    guint64 counter;
+    guint64    counter;
+    gboolean   prune;
   } *gather_data = user_data;
 
   overlap = gcal_range_calculate_overlap (range, gather_data->range, &position);
 
   if (overlap == GCAL_RANGE_NO_OVERLAP)
     {
-      if (position == GCAL_RANGE_BEFORE)
-        return GCAL_TRAVERSE_CONTINUE;
-      if (position == GCAL_RANGE_AFTER)
+      /* Position is only monotonic, and thus safe to stop on, when pruning.
+       * Otherwise a range after the query is skipped, never counted. */
+      if (position == GCAL_RANGE_AFTER && gather_data->prune)
         return GCAL_TRAVERSE_STOP;
+      return GCAL_TRAVERSE_CONTINUE;
     }
 
   gather_data->counter++;
@@ -441,17 +568,19 @@ has_entries_at_range (GcalRange *range,
 
   struct {
     GcalRange *range;
-    gboolean has_entries;
+    gboolean   has_entries;
+    gboolean   prune;
   } *gather_data = user_data;
 
   overlap = gcal_range_calculate_overlap (range, gather_data->range, &position);
 
   if (overlap == GCAL_RANGE_NO_OVERLAP)
     {
-      if (position == GCAL_RANGE_BEFORE)
-        return GCAL_TRAVERSE_CONTINUE;
-      if (position == GCAL_RANGE_AFTER)
+      /* Position is only monotonic, and thus safe to stop on, when pruning.
+       * Otherwise a range after the query is skipped, never counted. */
+      if (position == GCAL_RANGE_AFTER && gather_data->prune)
         return GCAL_TRAVERSE_STOP;
+      return GCAL_TRAVERSE_CONTINUE;
     }
 
   gather_data->has_entries = TRUE;
@@ -631,6 +760,9 @@ gcal_range_tree_add_range (GcalRangeTree *self,
   g_return_if_fail (self);
   g_return_if_fail (range);
 
+  if (gcal_range_get_range_type (range) == GCAL_RANGE_DATE_ONLY)
+    self->has_date_only = TRUE;
+
   self->root = insert (self->root, range, data, self->destroy_func);
 }
 
@@ -735,14 +867,16 @@ gcal_range_tree_get_data_at_range (GcalRangeTree *self,
   struct {
     GcalRange *range;
     GPtrArray **array;
-  } gather_data = { range, &data };
+    gboolean   prune;
+  } gather_data = { range, &data, FALSE };
 
   g_return_val_if_fail (self, NULL);
   g_return_val_if_fail (range, NULL);
 
   data = NULL;
+  gather_data.prune = can_prune_query (self, range);
 
-  gcal_range_tree_traverse (self, G_IN_ORDER, gather_data_at_range, &gather_data);
+  traverse_overlapping (self, range, gather_data_at_range, &gather_data);
 
   return data;
 }
@@ -754,12 +888,15 @@ gcal_range_tree_has_entries_at_range (GcalRangeTree *self,
   struct {
     GcalRange *range;
     gboolean has_entry;
-  } gather_data = { range, FALSE };
+    gboolean prune;
+  } gather_data = { range, FALSE, FALSE };
 
   g_return_val_if_fail (self, FALSE);
   g_return_val_if_fail (range, FALSE);
 
-  gcal_range_tree_traverse (self, G_IN_ORDER, has_entries_at_range, &gather_data);
+  gather_data.prune = can_prune_query (self, range);
+
+  traverse_overlapping (self, range, has_entries_at_range, &gather_data);
 
   return gather_data.has_entry;
 }
@@ -781,14 +918,34 @@ gcal_range_tree_count_entries_at_range (GcalRangeTree *self,
   struct {
     GcalRange *range;
     guint64 counter;
-  } gather_data = { range, 0 };
+    gboolean prune;
+  } gather_data = { range, 0, FALSE };
 
   g_return_val_if_fail (self, 0);
   g_return_val_if_fail (range, 0);
 
-  gcal_range_tree_traverse (self, G_IN_ORDER, count_entries_at_range, &gather_data);
+  gather_data.prune = can_prune_query (self, range);
+
+  traverse_overlapping (self, range, count_entries_at_range, &gather_data);
 
   return gather_data.counter;
+}
+
+/**
+ * gcal_range_tree_check_invariants:
+ * @self: a #GcalRangeTree
+ *
+ * Internal: for tests. Checks that every node caches the greatest range
+ * end of its subtree, and that heights and AVL balance hold.
+ *
+ * Returns: %TRUE if the invariants hold
+ */
+gboolean
+gcal_range_tree_check_invariants (GcalRangeTree *self)
+{
+  g_return_val_if_fail (self, FALSE);
+
+  return check_invariants (self->root);
 }
 
 /**

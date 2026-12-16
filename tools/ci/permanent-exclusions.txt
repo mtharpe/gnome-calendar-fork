@@ -1,0 +1,5 @@
+# Tests that fail in the SDK job for a reason that is not a bug, one per line as
+# "name: reason" (read by tools/ci/check-test-results.py; a line without a reason
+# is an error). This is not a place to hide failures: anything that is broken
+# belongs in known-failures.txt with a plan to fix it.
+calendar-package: all 24 cases fail in the SDK sandbox because package-calendar.py refuses to run outside a container unless CALENDAR_CI=1 (seen on the Sprite, 2026-12-06). No CI job runs tools/tests/test_calendar_package.py with CALENDAR_CI=1 today, so it is unguarded until one does

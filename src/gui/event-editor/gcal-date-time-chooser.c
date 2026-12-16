@@ -214,15 +214,22 @@ get_12h_regex (void)
   if (g_once_init_enter_pointer (&regex))
     {
       g_autoptr (GError) error = NULL;
+      g_autofree gchar *escaped_am = NULL;
+      g_autofree gchar *escaped_pm = NULL;
       g_autofree gchar *str = NULL;
+      GRegex *compiled;
 
+      escaped_am = g_regex_escape_string (_ ("AM"), -1);
+      escaped_pm = g_regex_escape_string (_ ("PM"), -1);
       str = g_strdup_printf ("^(?<hour>[0-9]{1,2})([\\-:./_,'a-z](?<minute>[0-9]{1,2}))? ?(?<ampm>%s|%s)(?: \\(UTC(?:[+-][0-9]{1,2}(?::[0-9]{2})?)?\\))?$",
-                             _ ("AM"), _ ("PM"));
+                             escaped_am, escaped_pm);
 
-      regex = g_regex_new (str, G_REGEX_CASELESS, 0, &error);
+      compiled = g_regex_new (str, G_REGEX_CASELESS, 0, &error);
 
       if (error)
         g_error ("Failed to compile regex: %s. Aborting...", error->message);
+
+      g_once_init_leave_pointer (&regex, compiled);
     }
 
   return regex;
@@ -236,11 +243,14 @@ get_24h_regex (void)
   if (g_once_init_enter_pointer (&regex))
     {
       g_autoptr (GError) error = NULL;
+      GRegex *compiled;
 
-      regex = g_regex_new ("^(?<hour>[0-9]{1,2})([\\-:./_,'a-z](?<minute>[0-9]{1,2}))?(?: \\(UTC(?:[+-][0-9]{1,2}(?::[0-9]{2})?)?\\))?$", G_REGEX_CASELESS, 0, &error);
+      compiled = g_regex_new ("^(?<hour>[0-9]{1,2})([\\-:./_,'a-z](?<minute>[0-9]{1,2}))?(?: \\(UTC(?:[+-][0-9]{1,2}(?::[0-9]{2})?)?\\))?$", G_REGEX_CASELESS, 0, &error);
 
       if (error)
         g_error ("Failed to compile regex: %s. Aborting...", error->message);
+
+      g_once_init_leave_pointer (&regex, compiled);
     }
 
   return regex;
@@ -293,9 +303,12 @@ validate_and_normalize_time_entry (GcalDateTimeChooser *self)
         minute_str = g_match_info_fetch_named (match_info, "minute");
         ampm_str = g_match_info_fetch_named (match_info, "ampm");
 
+        g_autofree gchar *folded_ampm = g_utf8_casefold (ampm_str, -1);
+        g_autofree gchar *folded_am = g_utf8_casefold (_ ("AM"), -1);
+
         hour = g_ascii_strtoll (hour_str, NULL, 10);
         minute = g_ascii_strtoll (minute_str, NULL, 10);
-        am = (g_ascii_strcasecmp (ampm_str, _ ("AM")) == 0);
+        am = (g_strcmp0 (folded_ampm, folded_am) == 0);
 
         if (hour == 0 || hour > 12 || minute > 59)
           {
@@ -332,7 +345,6 @@ validate_and_normalize_time_entry (GcalDateTimeChooser *self)
         g_autoptr (GDateTime) date_time = NULL;
         g_autofree gchar *minute_str = NULL;
         g_autofree gchar *hour_str = NULL;
-        g_autofree gchar *ampm_str = NULL;
         gint64 hour, minute;
 
         if (!g_regex_match (get_24h_regex (), text, 0, &match_info))
@@ -443,7 +455,7 @@ on_time_popover_shown_cb (GtkPopover          *popover,
   validate_and_normalize_time_entry (self);
 }
 
-static void
+static gboolean
 on_spin_button_output_cb (GtkWidget           *widget,
                           GcalDateTimeChooser *self)
 {
@@ -456,6 +468,8 @@ on_spin_button_output_cb (GtkWidget           *widget,
 
   text = g_strdup_printf ("%02d", hour);
   gtk_editable_set_text (GTK_EDITABLE (widget), text);
+
+  return TRUE;
 }
 
 static void
@@ -756,7 +770,7 @@ gcal_date_time_chooser_get_date_time (GcalDateTimeChooser *self)
 {
   g_assert (GCAL_IS_DATE_TIME_CHOOSER (self));
 
-  return g_date_time_ref (self->date_time);
+  return self->date_time;
 }
 
 /**

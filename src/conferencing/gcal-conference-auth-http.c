@@ -52,7 +52,13 @@ on_refreshed (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr (GError) error = NULL;
   g_autoptr (GcalConferenceTokens) tokens = gcal_conference_oauth_refresh_finish (GCAL_CONFERENCE_OAUTH (source), result, &error);
   if (!tokens)
-    g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Conference authorization requires sign-in again");
+    {
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+          (error && error->domain == GCAL_CONFERENCE_ERROR))
+        g_task_return_error (task, g_steal_pointer (&error));
+      else
+        g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Conference authorization requires sign-in again");
+    }
   else
     send_token (task, tokens);
 }
@@ -65,7 +71,11 @@ on_loaded (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr (GcalConferenceTokens) tokens = gcal_conference_credentials_load_finish (GCAL_CONFERENCE_CREDENTIALS (source), result, &error);
   if (!tokens)
     {
-      g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Unlock or reconnect this conference identity");
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+          (error && error->domain == GCAL_CONFERENCE_ERROR))
+        g_task_return_error (task, g_steal_pointer (&error));
+      else
+        g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Unlock or reconnect this conference identity");
       return;
     }
   if (tokens->expires_at <= g_get_real_time () / G_USEC_PER_SEC + 60)
@@ -82,12 +92,15 @@ void
 gcal_conference_auth_http_send_async (GcalConferenceHttp *http, GcalConferenceCredentials *credentials, GcalConferenceOAuth *oauth, GcalConferenceConnection *connection, GcalConferenceHttpRequest *request, GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
 {
   g_autoptr (GTask) task = g_task_new (http, cancel, callback, data);
+  g_task_set_source_tag (task, gcal_conference_auth_http_send_async);
+  g_task_set_check_cancellable (task, FALSE);
+  if (g_task_return_error_if_cancelled (task))
+    return;
   AuthorizedCall *call = g_new0 (AuthorizedCall, 1);
   call->credentials = g_object_ref (credentials);
   call->oauth = oauth ? g_object_ref (oauth) : NULL;
   call->connection = g_object_ref (connection);
   call->request = gcal_conference_http_request_ref (request);
-  g_task_set_source_tag (task, gcal_conference_auth_http_send_async);
   g_task_set_task_data (task, call, (GDestroyNotify) call_free);
   gcal_conference_credentials_load_async (credentials, connection, cancel, on_loaded, g_object_ref (task));
 }

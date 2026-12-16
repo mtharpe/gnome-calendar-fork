@@ -3,7 +3,8 @@
 # test that quietly starts skipping cannot hide inside --min-tests. An empty file
 # means no skips are allowed.
 #
-# Both skip when CALENDAR_TEST_NO_FLATPAK_PORTAL=1, which tools/run-sdk-tests.sh
-# sets in CI and in ./build.sh (no Flatpak portal in the SDK sandbox):
+# Both skip whenever CALENDAR_TEST_NO_FLATPAK_PORTAL=1: this run has no Flatpak
+# portal for WebKit's sandboxed subprocesses. tools/run-sdk-tests.sh and
+# tools/ci/run-sdk-tests-container.sh set it for the SDK builds.
 conference-web-flow
 conference-zoom-web

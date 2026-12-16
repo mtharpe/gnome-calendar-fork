@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Self-test for check-tap-cases.py with inline meson testlog fixtures.
 
-Run by the wayland-popover job (.github/workflows/tests.yml); no build needed:
+Run by the wayland-tests job (.circleci/config.yml); no build needed:
     python3 tools/ci/test-check-tap-cases.py
 """
 import json
@@ -98,6 +98,47 @@ def main():
                     "ok 1 /popover/group"]
         rc, out = run(tmp, tap(*sub_fail, "ok 2 /popover/b", "ok 3 /popover/c", plan=3))
         check("a failed indented subtest fails", rc == 1 and "subtest NOT OK: /popover/group/x" in out, out)
+
+        sub_plan_skip = ["# Subtest: /popover/group", "    1..0 # SKIP no portal",
+                         "ok 1 /popover/group"]
+        rc, out = run(tmp, tap(*sub_plan_skip, "ok 2 /popover/b", "ok 3 /popover/c", plan=3))
+        check("a skipped indented subtest plan (1..0 # SKIP) fails",
+              rc == 1 and "subtest PLAN SKIP" in out, out)
+
+        for bad_result in ("FAIL", "TIMEOUT", "SKIP", "ERROR"):
+            rc, out = run(tmp, tap(*good), result=bad_result)
+            check(f"non-OK meson result ({bad_result}) fails even with clean TAP",
+                  rc == 1 and "expected 'OK'" in out, out)
+
+    # --cases-from-source derives the floor from the C source.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = pathlib.Path(t)
+        (tmp / "t.c").write_text(
+            "/* g_test_add (\"/x/commented\", ...); */\n"
+            "// g_test_add_func (\"/x/line-comment\", f);\n"
+            "const char *glob = \"text/*\";\n"
+            "char q = '\"';\n"
+            "g_test_add_func (\"/x/a\", a);\n"
+            "const char *close_pat = \"*/\";\n"
+            "g_test_add (\"/x/b\", Fixture, NULL, setup, b, teardown);\n"
+            "g_test_add_data_func (\"/x/c\", NULL, c);\n")
+        (tmp / "log.json").write_text(json.dumps(
+            {"name": "calendar:event-popover", "result": "OK", "stdout": tap(*good[:2])}) + "\n")
+        p = subprocess.run([sys.executable, str(CHECKER), "--test", "event-popover",
+                            "--cases-from-source", str(tmp / "t.c"), str(tmp / "log.json")],
+                           capture_output=True, text=True)
+        check("a case missing against the source count fails (2 ran, 3 registered)",
+              p.returncode == 1 and "fewer than --min-cases 3" in p.stdout, p.stdout + p.stderr)
+        (tmp / "log.json").write_text(json.dumps(
+            {"name": "calendar:event-popover", "result": "OK", "stdout": tap(*good)}) + "\n")
+        p = subprocess.run([sys.executable, str(CHECKER), "--test", "event-popover",
+                            "--cases-from-source", str(tmp / "t.c"), str(tmp / "log.json")],
+                           capture_output=True, text=True)
+        check("all registered cases ran passes", p.returncode == 0, p.stdout + p.stderr)
+        p = subprocess.run([sys.executable, str(CHECKER), "--test", "event-popover",
+                            "--cases-from-source", str(tmp / "missing.c"), str(tmp / "log.json")],
+                           capture_output=True, text=True)
+        check("a missing source file is an error", p.returncode != 0, p.stdout + p.stderr)
 
     if failures:
         print(f"{len(failures)} self-test(s) failed")

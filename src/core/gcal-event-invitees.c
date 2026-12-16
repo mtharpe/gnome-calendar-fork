@@ -276,13 +276,19 @@ gcal_calendar_dup_my_addresses (GcalCalendar *calendar)
 {
   g_autoptr (GPtrArray) out = g_ptr_array_new_with_free_func (g_free);
   g_autofree gchar *account = NULL;
-  ESource *source;
+  ESource *sources[2];
 
   g_return_val_if_fail (GCAL_IS_CALENDAR (calendar), NULL);
 
-  source = gcal_calendar_get_source (calendar);
-  if (source)
+  sources[0] = gcal_calendar_get_source (calendar);
+  sources[1] = gcal_calendar_get_parent_source (calendar);
+  for (guint i = 0; i < G_N_ELEMENTS (sources); i++)
     {
+      ESource *source = sources[i];
+
+      if (!source || (i == 1 && source == sources[0]))
+        continue;
+
       if (e_source_has_extension (source, E_SOURCE_EXTENSION_MAIL_IDENTITY))
         {
           ESourceMailIdentity *identity = e_source_get_extension (source, E_SOURCE_EXTENSION_MAIL_IDENTITY);
@@ -304,11 +310,22 @@ gcal_calendar_dup_my_addresses (GcalCalendar *calendar)
 
           add_address (out, e_source_authentication_get_user (auth));
         }
+
+      if (e_source_has_extension (source, E_SOURCE_EXTENSION_WEBDAV_BACKEND))
+        {
+          ESourceWebdav *webdav = e_source_get_extension (source, E_SOURCE_EXTENSION_WEBDAV_BACKEND);
+
+          add_address (out, e_source_webdav_get_email_address (webdav));
+        }
     }
 
-  /* Reading the backend property is a synchronous D-Bus round trip, and the
-   * popover resolves this for every preview. Ask the backend only when the
-   * source does not already identify the account (e.g. a bare CalDAV source). */
+  /* Include the backend's own email address cached during async calendar init
+   * (zero D-Bus round trips on the main thread). */
+  add_address (out, gcal_calendar_get_email_address (calendar));
+
+  /* Reading the backend property synchronously is a D-Bus round trip, and the
+   * popover resolves this for every preview. Fall back to it only when neither
+   * the source nor the cached backend property identified the account. */
   if (out->len == 0)
     {
       account = gcal_reminder_dup_account_email (gcal_calendar_get_client (calendar));

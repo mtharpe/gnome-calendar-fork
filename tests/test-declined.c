@@ -1,8 +1,8 @@
 /* test-declined.c
  *
- * Which event belongs to the user and which one the user has declined.
- * An invitation still asking for a reply (RSVP=TRUE) is not declined, and
- * an organizer's own attendee row says nothing about a reply.
+ * Which event belongs to the user, which one the user has declined (including
+ * when a server like Google CalDAV leaves RSVP=TRUE alongside PARTSTAT=DECLINED),
+ * which invitations are unanswered, and unified optimistic reply tracking.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -127,12 +127,13 @@ other_attendee (void)
 static void
 declined_with_rsvp (void)
 {
+  /* Google CalDAV routinely preserves RSVP=TRUE even after PARTSTAT=DECLINED. */
   g_autoptr (GcalEvent) event = make_event (
     "ORGANIZER:mailto:boss@work.example\n"
     "ATTENDEE;PARTSTAT=DECLINED;RSVP=TRUE:mailto:me@work.example\n");
 
   g_assert_true (gcal_event_has_my_attendee (event, me));
-  g_assert_false (gcal_event_is_declined (event, me));
+  g_assert_true (gcal_event_is_declined (event, me));
 }
 
 static void
@@ -705,11 +706,138 @@ pending_decline_ignores_empty_uid (void)
   g_assert_cmpuint (criticals, ==, 0);
 }
 
+static void
+declined_requires_all_matching_attendees (void)
+{
+  const gchar * const aliases[] = { "me@work.example", "alias@work.example", NULL };
+  g_autoptr (GcalEvent) mixed = make_event (
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=DECLINED:mailto:me@work.example\n"
+    "ATTENDEE;PARTSTAT=ACCEPTED:mailto:alias@work.example\n");
+  g_autoptr (GcalEvent) second_rsvp = make_event (
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=DECLINED:mailto:me@work.example\n"
+    "ATTENDEE;PARTSTAT=DECLINED;RSVP=TRUE:mailto:alias@work.example\n");
+  g_autoptr (GcalEvent) both_declined = make_event (
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=DECLINED:mailto:me@work.example\n"
+    "ATTENDEE;PARTSTAT=DECLINED:mailto:alias@work.example\n");
+
+  g_assert_false (gcal_event_is_declined (mixed, aliases));
+  g_assert_true (gcal_event_is_declined (second_rsvp, aliases));
+  g_assert_true (gcal_event_is_declined (both_declined, aliases));
+}
+
+static GcalCalendar *
+google_calendar_for (const gchar *address)
+{
+  g_autoptr (ESource) collection = e_source_new_with_uid ("google-acct", NULL, NULL);
+  g_autoptr (ESource) source = e_source_new_with_uid ("google-cal", NULL, NULL);
+  g_autofree gchar *escaped = g_uri_escape_string (address, NULL, FALSE);
+  g_autofree gchar *path = g_strdup_printf ("/caldav/v2/%s/events", escaped);
+  g_autoptr (GError) error = NULL;
+  GcalCalendar *calendar;
+
+  e_source_backend_set_backend_name (e_source_get_extension (collection, E_SOURCE_EXTENSION_COLLECTION), "google");
+  e_source_collection_set_identity (e_source_get_extension (collection, E_SOURCE_EXTENSION_COLLECTION), address);
+  e_source_set_parent (source, "google-acct");
+  e_source_webdav_set_resource_path (e_source_get_extension (source, E_SOURCE_EXTENSION_WEBDAV_BACKEND), path);
+
+  calendar = g_initable_new (GCAL_TYPE_STUB_CALENDAR, NULL, &error,
+                             "source", source,
+                             "parent-source", collection,
+                             NULL);
+  g_assert_no_error (error);
+  return calendar;
+}
+
+static void
+unanswered_invitation_rules (void)
+{
+  g_autoptr (GcalCalendar) calendar = google_calendar_for ("me@work.example");
+  g_autoptr (GcalEvent) needs_action = make_event_on (calendar,
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@work.example\n");
+  g_autoptr (GcalEvent) omitted_partstat = make_event_on (calendar,
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE:mailto:me@work.example\n");
+  g_autoptr (GcalEvent) accepted_with_rsvp = make_event_on (calendar,
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:me@work.example\n");
+  g_autoptr (GcalEvent) tentative_with_rsvp = make_event_on (calendar,
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=TENTATIVE;RSVP=TRUE:mailto:me@work.example\n");
+  g_autoptr (GcalEvent) declined_with_rsvp_ev = make_event_on (calendar,
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=DECLINED;RSVP=TRUE:mailto:me@work.example\n");
+  g_autoptr (GcalEvent) cancelled = make_event_on (calendar,
+    "STATUS:CANCELLED\n"
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@work.example\n");
+  g_autoptr (GcalEvent) own_event = make_event_on (calendar,
+    "ORGANIZER:mailto:me@work.example\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@work.example\n");
+
+  g_assert_true (gcal_event_is_unanswered_invitation (needs_action, me));
+  g_assert_true (gcal_event_is_unanswered_invitation (omitted_partstat, me));
+  g_assert_false (gcal_event_is_unanswered_invitation (accepted_with_rsvp, me));
+  g_assert_false (gcal_event_is_unanswered_invitation (tentative_with_rsvp, me));
+  g_assert_false (gcal_event_is_unanswered_invitation (declined_with_rsvp_ev, me));
+  g_assert_false (gcal_event_is_unanswered_invitation (cancelled, me));
+  g_assert_false (gcal_event_is_unanswered_invitation (own_event, me));
+}
+
+static void
+count_pending_signal (GcalTimeline *timeline,
+                      gpointer      user_data)
+{
+  (*(guint *) user_data)++;
+}
+
+static void
+pending_reply_unified_tracking (void)
+{
+  g_autoptr (GcalCalendar) calendar = calendar_with_identity ("me@work.example");
+  g_autoptr (GcalTimeline) timeline = gcal_timeline_new ();
+  g_autoptr (GcalEvent) invite = make_event_on (calendar,
+    "ORGANIZER:mailto:boss@work.example\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@work.example\n");
+  g_autoptr (GcalEvent) organized = make_event_on (calendar,
+    "ORGANIZER:mailto:me@work.example\n"
+    "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@work.example\n");
+  const gchar *uid = gcal_event_get_uid (invite);
+  guint changes = 0;
+
+  g_object_set (timeline, "hide-declined", TRUE, NULL);
+  g_signal_connect (timeline, "pending-replies-changed", G_CALLBACK (count_pending_signal), &changes);
+
+  g_assert_cmpint (gcal_timeline_get_event_rsvp_status (timeline, organized), ==, GCAL_EVENT_ATTENDEE_PART_NONE);
+  g_assert_cmpint (gcal_timeline_get_event_rsvp_status (timeline, invite), ==, GCAL_EVENT_ATTENDEE_PART_NEEDS_ACTION);
+
+  gcal_timeline_set_pending_reply (timeline, uid, GCAL_EVENT_ATTENDEE_PART_TENTATIVE);
+  g_assert_cmpuint (changes, ==, 1);
+  g_assert_cmpint (gcal_timeline_get_effective_reply (timeline, invite), ==, GCAL_EVENT_ATTENDEE_PART_TENTATIVE);
+  g_assert_cmpint (gcal_timeline_get_event_rsvp_status (timeline, invite), ==, GCAL_EVENT_ATTENDEE_PART_TENTATIVE);
+  g_assert_false (gcal_timeline_event_is_pending_declined (timeline, invite));
+
+  /* Switching to DECLINED hides it and confirming keeps it suppressed until EDS delivers the update. */
+  gcal_timeline_set_pending_reply (timeline, uid, GCAL_EVENT_ATTENDEE_PART_DECLINED);
+  g_assert_true (gcal_timeline_event_is_pending_declined (timeline, invite));
+  gcal_timeline_confirm_pending_reply (timeline, uid);
+  g_assert_true (gcal_timeline_event_is_pending_declined (timeline, invite));
+
+  /* Removing on failure restores the stored NEEDS-ACTION status immediately. */
+  gcal_timeline_remove_pending_reply (timeline, uid);
+  g_assert_false (gcal_timeline_event_is_pending_declined (timeline, invite));
+  g_assert_cmpint (gcal_timeline_get_effective_reply (timeline, invite), ==, GCAL_EVENT_ATTENDEE_PART_NEEDS_ACTION);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/declined/declined", declined);
+  g_test_add_func ("/declined/declined-requires-all-matching", declined_requires_all_matching_attendees);
   g_test_add_func ("/declined/accepted", accepted);
   g_test_add_func ("/declined/tentative", tentative);
   g_test_add_func ("/declined/no-attendee", no_attendee);
@@ -739,5 +867,7 @@ main (int argc, char **argv)
   g_test_add_func ("/declined/pending-decline-series-uid", pending_decline_series_uid);
   g_test_add_func ("/declined/pending-decline-owns-uid", pending_decline_owns_uid);
   g_test_add_func ("/declined/pending-decline-ignores-empty-uid", pending_decline_ignores_empty_uid);
+  g_test_add_func ("/declined/unanswered-invitation-rules", unanswered_invitation_rules);
+  g_test_add_func ("/declined/pending-reply-unified-tracking", pending_reply_unified_tracking);
   return g_test_run ();
 }

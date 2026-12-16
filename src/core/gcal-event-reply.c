@@ -2,6 +2,7 @@
 #define G_LOG_DOMAIN "GcalEventReply"
 
 #include "gcal-event-reply.h"
+#include "gcal-application-lifetime.h"
 #include "gcal-calendar-write.h"
 #include "gcal-event-invitees.h"
 #include "gcal-utils.h"
@@ -97,8 +98,8 @@ to_gcal_partstat (ICalParameterPartstat partstat)
  * Rules
  */
 
-/* EWS and Microsoft 365 send a meeting response only from receive_objects
- * (AcceptItem/DeclineItem), never when the item is saved. */
+/* EWS and Microsoft 365 send a meeting response from receive_objects
+ * (AcceptItem/DeclineItem via iTIP METHOD:REPLY), not modify_object. */
 static gboolean
 responds_only_on_receive (const gchar *backend)
 {
@@ -113,6 +114,15 @@ calendar_backend_name (GcalCalendar *calendar)
   if (!e_source_has_extension (source, E_SOURCE_EXTENSION_CALENDAR))
     return NULL;
   return e_source_backend_get_backend_name (e_source_get_extension (source, E_SOURCE_EXTENSION_CALENDAR));
+}
+
+static gboolean
+calendar_uses_receive_reply (GcalCalendar *calendar)
+{
+  g_autofree gchar *collection = NULL;
+
+  collection = gcal_calendar_dup_collection_backend (calendar, NULL);
+  return responds_only_on_receive (collection) || responds_only_on_receive (calendar_backend_name (calendar));
 }
 
 static ESourceWebdav *
@@ -134,8 +144,6 @@ gcal_calendar_can_deliver_replies (GcalCalendar *calendar)
   g_return_val_if_fail (GCAL_IS_CALENDAR (calendar), FALSE);
 
   collection = gcal_calendar_dup_collection_backend (calendar, NULL);
-  if (responds_only_on_receive (collection) || responds_only_on_receive (calendar_backend_name (calendar)))
-    return FALSE;
 
   /* Google schedules the reply when the PARTSTAT is saved; see the header. */
   if (!g_strcmp0 (collection, "google"))
@@ -282,8 +290,8 @@ gcal_event_is_declined (GcalEvent           *event,
                         const gchar * const *my_addresses)
 {
   ICalComponent *component;
-  ICalProperty *mine;
-  gboolean declined;
+  gboolean matched = FALSE;
+  gboolean all_declined = TRUE;
 
   g_return_val_if_fail (GCAL_IS_EVENT (event), FALSE);
 
@@ -292,11 +300,42 @@ gcal_event_is_declined (GcalEvent           *event,
     return FALSE;
 
   component = e_cal_component_get_icalcomponent (gcal_event_get_component (event));
-  mine = find_my_attendee (component, my_addresses);
-  declined = mine && property_partstat (mine) == I_CAL_PARTSTAT_DECLINED &&
-             !property_rsvp (mine) && !is_my_organizer (component, my_addresses);
-  g_clear_object (&mine);
-  return declined;
+  if (is_my_organizer (component, my_addresses))
+    return FALSE;
+
+  for (ICalProperty *prop = i_cal_component_get_first_property (component, I_CAL_ATTENDEE_PROPERTY);
+       prop;
+       g_object_unref (prop), prop = i_cal_component_get_next_property (component, I_CAL_ATTENDEE_PROPERTY))
+    {
+      if (!is_my_address (i_cal_property_get_attendee (prop), my_addresses))
+        continue;
+      matched = TRUE;
+      if (property_partstat (prop) != I_CAL_PARTSTAT_DECLINED)
+        all_declined = FALSE;
+    }
+
+  return matched && all_declined;
+}
+
+gboolean
+gcal_event_is_unanswered_invitation (GcalEvent           *event,
+                                     const gchar * const *my_addresses)
+{
+  ICalComponent *component;
+
+  g_return_val_if_fail (GCAL_IS_EVENT (event), FALSE);
+
+  if (!gcal_event_get_calendar (event) || !my_addresses || !*my_addresses)
+    return FALSE;
+
+  component = e_cal_component_get_icalcomponent (gcal_event_get_component (event));
+  if (i_cal_component_get_status (component) == I_CAL_STATUS_CANCELLED)
+    return FALSE;
+
+  if (!gcal_event_can_reply (event, my_addresses))
+    return FALSE;
+
+  return gcal_event_get_my_reply (event, my_addresses) == GCAL_EVENT_ATTENDEE_PART_NEEDS_ACTION;
 }
 
 /*
@@ -311,6 +350,7 @@ typedef struct
 
 typedef struct
 {
+  GApplication *application;
   GcalCalendar *calendar;
   gchar **my_addresses;
   ICalParameterPartstat partstat;
@@ -318,6 +358,15 @@ typedef struct
   /* Writes the backend confirmed so far. */
   guint confirmed;
 } ReplyData;
+
+static void
+release_application (ReplyData *data)
+{
+  if (!data->application)
+    return;
+  gcal_application_operation_release (data->application);
+  g_clear_object (&data->application);
+}
 
 static void
 reply_write_free (ReplyWrite *write)
@@ -329,6 +378,7 @@ reply_write_free (ReplyWrite *write)
 static void
 reply_data_free (ReplyData *data)
 {
+  release_application (data);
   g_clear_object (&data->calendar);
   g_strfreev (data->my_addresses);
   g_queue_clear_full (&data->writes, (GDestroyNotify) reply_write_free);
@@ -341,6 +391,7 @@ return_not_saved (GTask  *task,
 {
   ReplyData *data = g_task_get_task_data (task);
 
+  release_application (data);
   if (diagnostic)
     g_debug ("Reply not saved: %s", diagnostic->message);
   if (data->confirmed > 0)
@@ -417,8 +468,10 @@ run_next_write (GTask *task)
   GcalManager *manager = g_task_get_source_object (task);
   ReplyWrite *write;
 
-  if (g_task_return_error_if_cancelled (task))
+  if (g_cancellable_is_cancelled (g_task_get_cancellable (task)))
     {
+      release_application (data);
+      g_task_return_error_if_cancelled (task);
       g_object_unref (task);
       return;
     }
@@ -426,6 +479,7 @@ run_next_write (GTask *task)
   write = g_queue_pop_head (&data->writes);
   if (!write)
     {
+      release_application (data);
       g_task_return_boolean (task, TRUE);
       g_object_unref (task);
       return;
@@ -433,7 +487,10 @@ run_next_write (GTask *task)
 
   /* A known offline EDS write only reaches its cache. The online check
    * cannot rule out EDS disconnecting before it takes the write. */
-  gcal_calendar_write_backend_run_online_async (gcal_manager_get_write_backend (manager), GCAL_CALENDAR_WRITE_UPDATE,
+  gcal_calendar_write_backend_run_online_async (gcal_manager_get_write_backend (manager),
+                                                calendar_uses_receive_reply (data->calendar)
+                                                  ? GCAL_CALENDAR_WRITE_RECEIVE_REPLY
+                                                  : GCAL_CALENDAR_WRITE_UPDATE,
                                                 data->calendar, NULL, write->snapshot, write->mod,
                                                 g_task_get_cancellable (task), on_reply_written, task);
   reply_write_free (write);
@@ -523,6 +580,28 @@ on_series_loaded (GObject      *source,
         master = item->data;
       }
 
+  /* A stored exception can arrive without its master: an organizer's
+   * single-occurrence invitation, or a series the calendar never stored
+   * whole. A series-wide reply then answers every occurrence the calendar
+   * holds, which is all it can answer. */
+  if (components && !master)
+    {
+      gboolean queued = FALSE;
+
+      for (GSList *item = components; item; item = item->next)
+        if (e_cal_component_get_status (item->data) != I_CAL_STATUS_CANCELLED)
+          queued |= queue_reply (data, item->data, GCAL_RECURRENCE_MOD_THIS_ONLY);
+
+      g_slist_free_full (components, g_object_unref);
+      if (!queued)
+        {
+          return_not_saved (task, error);
+          return;
+        }
+      run_next_write (g_steal_pointer (&task));
+      return;
+    }
+
   /* The master first, with MOD_ALL. More than one master is no series to reply to. */
   if (!master || ambiguous || !queue_reply (data, master, GCAL_RECURRENCE_MOD_ALL))
     {
@@ -533,7 +612,7 @@ on_series_loaded (GObject      *source,
 
   /* Then each stored exception that still lists the user, on its own. */
   for (GSList *item = components; item; item = item->next)
-    if (item->data != master)
+    if (item->data != master && e_cal_component_get_status (item->data) != I_CAL_STATUS_CANCELLED)
       queue_reply (data, item->data, GCAL_RECURRENCE_MOD_THIS_ONLY);
 
   g_slist_free_full (components, g_object_unref);
@@ -581,10 +660,17 @@ gcal_event_reply_async (GcalManager               *manager,
   data->my_addresses = g_strdupv ((gchar **) my_addresses);
   data->partstat = to_ical_partstat (reply);
   g_queue_init (&data->writes);
+  GApplication *application = g_application_get_default ();
+  if (application)
+    {
+      data->application = g_object_ref (application);
+      gcal_application_operation_hold (application);
+    }
   g_task_set_task_data (task, data, (GDestroyNotify) reply_data_free);
 
   if (data->partstat == I_CAL_PARTSTAT_NONE)
     {
+      release_application (data);
       g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Not a reply: %d", reply);
       return;
     }

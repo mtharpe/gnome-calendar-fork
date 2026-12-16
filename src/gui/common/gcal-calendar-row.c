@@ -35,7 +35,9 @@ struct _GcalCalendarRow
   GtkBox             *header_box;
   GtkImage           *color_image;
   GtkImage           *visibility_image;
+  GtkLabel           *subtitle_label;
   GcalCalendar       *calendar;
+  char               *subtitle;
 };
 
 G_DEFINE_TYPE (GcalCalendarRow, gcal_calendar_row, ADW_TYPE_PREFERENCES_ROW)
@@ -44,6 +46,7 @@ enum
 {
   PROP_0,
   PROP_CALENDAR,
+  PROP_SUBTITLE,
   N_PROPS,
 };
 
@@ -109,6 +112,7 @@ gcal_calendar_row_finalize (GObject *object)
   GcalCalendarRow *self = (GcalCalendarRow *)object;
 
   g_clear_object (&self->calendar);
+  g_clear_pointer (&self->subtitle, g_free);
 
   G_OBJECT_CLASS (gcal_calendar_row_parent_class)->finalize (object);
 }
@@ -125,6 +129,10 @@ gcal_calendar_row_get_property (GObject    *object,
     {
     case PROP_CALENDAR:
       g_value_set_object (value, gcal_calendar_row_get_calendar (self));
+      break;
+
+    case PROP_SUBTITLE:
+      g_value_set_string (value, self->subtitle);
       break;
 
     default:
@@ -145,6 +153,14 @@ gcal_calendar_row_set_property (GObject      *object,
     case PROP_CALENDAR:
       g_assert (self->calendar == NULL);
       set_calendar (self, g_value_get_object (value));
+      break;
+
+    case PROP_SUBTITLE:
+      g_free (self->subtitle);
+      self->subtitle = g_value_dup_string (value);
+      if (self->subtitle_label)
+        gtk_widget_set_visible (GTK_WIDGET (self->subtitle_label),
+                                self->subtitle && *self->subtitle);
       break;
 
     default:
@@ -168,6 +184,12 @@ gcal_calendar_row_class_init (GcalCalendarRowClass *klass)
                                                    GCAL_TYPE_CALENDAR,
                                                    G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
 
+  properties[PROP_SUBTITLE] = g_param_spec_string ("subtitle",
+                                                    "Subtitle",
+                                                    "Optional second line, e.g. the account name",
+                                                    NULL,
+                                                    G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
   g_object_class_install_properties (object_class, N_PROPS, properties);
 
   gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/calendar/ui/common/gcal-calendar-row.ui");
@@ -176,6 +198,7 @@ gcal_calendar_row_class_init (GcalCalendarRowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, GcalCalendarRow, header_box);
   gtk_widget_class_bind_template_child (widget_class, GcalCalendarRow, color_image);
   gtk_widget_class_bind_template_child (widget_class, GcalCalendarRow, visibility_image);
+  gtk_widget_class_bind_template_child (widget_class, GcalCalendarRow, subtitle_label);
 }
 
 static void

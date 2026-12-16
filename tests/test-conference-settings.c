@@ -24,6 +24,9 @@ typedef struct
   /* hold_disconnect: sign-out waits in disconnecting until the test finishes it. */
   gboolean hold_disconnect;
   GTask *disconnecting;
+  /* hold_delete: meeting cleanup waits in deleting until the test finishes it. */
+  gboolean hold_delete;
+  GTask *deleting;
 } LocalProvider;
 typedef GObjectClass LocalProviderClass;
 static void local_iface_init (GcalConferenceProviderInterface *iface);
@@ -36,7 +39,10 @@ local_id (GcalConferenceProvider *p)
 static GcalConferenceCapabilities
 local_caps (GcalConferenceProvider *p)
 {
-  return ((LocalProvider *) p)->auth_only ? 0 : GCAL_CONFERENCE_CAPABILITY_CREATE;
+  LocalProvider *self = (LocalProvider *) p;
+  if (self->auth_only)
+    return 0;
+  return GCAL_CONFERENCE_CAPABILITY_CREATE | (self->hold_delete ? GCAL_CONFERENCE_CAPABILITY_DELETE : 0);
 }
 static void
 local_connect (GcalConferenceProvider *p, const char *uuid, GcalConferenceConnection *existing, GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
@@ -65,12 +71,26 @@ local_disconnect (GcalConferenceProvider *p, GcalConferenceConnection *connectio
     g_task_return_boolean (task, TRUE);
 }
 static void
+local_delete (GcalConferenceProvider *p, GcalConferenceConnection *connection, const GcalConferenceResource *resource,
+              GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr (GTask) task = g_task_new (p, cancel, callback, data);
+  g_task_set_source_tag (task, gcal_conference_provider_delete_async);
+  if (((LocalProvider *) p)->hold_delete)
+    {
+      g_set_object (&((LocalProvider *) p)->deleting, task);
+      return;
+    }
+  g_task_return_boolean (task, TRUE);
+}
+static void
 local_iface_init (GcalConferenceProviderInterface *iface)
 {
   iface->get_id = local_id;
   iface->get_capabilities = local_caps;
   iface->connect_async = local_connect;
   iface->disconnect_async = local_disconnect;
+  iface->delete_async = local_delete;
 }
 static void
 local_finalize (GObject *object)
@@ -78,6 +98,7 @@ local_finalize (GObject *object)
   LocalProvider *self = (LocalProvider *) object;
   g_clear_object (&self->pending);
   g_clear_object (&self->disconnecting);
+  g_clear_object (&self->deleting);
   g_free (self->uuid);
   g_free (self->subject);
   G_OBJECT_CLASS (local_provider_parent_class)->finalize (object);
@@ -1597,6 +1618,59 @@ connect_rows (Fixture *f, gconstpointer unused)
   while (g_main_context_iteration (NULL, FALSE))
     ;
 }
+static const char *
+zoom_connect_subtitle (GtkWidget *connect)
+{
+  g_autoptr (GPtrArray) rows = group_rows (connect);
+
+  for (guint i = 0; i < rows->len; i++)
+    if (!g_strcmp0 (adw_preferences_row_get_title (g_ptr_array_index (rows, i)), "Zoom"))
+      return adw_action_row_get_subtitle (ADW_ACTION_ROW (g_ptr_array_index (rows, i)));
+
+  g_assert_not_reached ();
+}
+static void
+connect_row_offers_another_zoom_account (Fixture *f, gconstpointer unused)
+{
+  const char *first_uuid = gcal_conference_connection_get_uuid (f->connection);
+  const char *second_uuid = "a9e385ba-118a-477a-a2ac-3af877c93bfb";
+
+  /* Start without a Zoom identity, with a Zoom service that can sign in. */
+  g_assert_true (gcal_conference_store_disconnect (f->store, first_uuid, NULL));
+  g_assert_true (gcal_conference_store_remove_connection (f->store, first_uuid, TRUE, NULL));
+  g_autoptr (GcalConferenceProvider) zoom = g_object_new (local_provider_get_type (), NULL);
+  gcal_conference_manager_add_provider (f->manager, zoom);
+  gcal_conference_manager_set_oauth (f->manager, NULL);
+
+  g_autoptr (GcalConferenceSettings) settings = GCAL_CONFERENCE_SETTINGS (g_object_ref_sink (gcal_conference_settings_new (f->manager)));
+  GtkWidget *connect = settings_group (settings, "connect_group");
+  g_assert_cmpstr (zoom_connect_subtitle (connect), ==, "Connect a verified conference identity");
+
+  /* Signing in on the same row again adds another account, so once one
+   * exists the row says so, without reopening Settings. */
+  g_autoptr (GcalConferenceConnection) first = gcal_conference_connection_new (first_uuid, "zoom", "first-subject", "issuer", "first@example.org", "First identity", NULL);
+  g_assert_true (gcal_conference_store_put_connection (f->store, first, NULL));
+  settle ();
+  g_assert_cmpstr (zoom_connect_subtitle (connect), ==, "Connect another Zoom account");
+
+  /* A second identity keeps the hint and gets its own account row. */
+  g_autoptr (GcalConferenceConnection) second = gcal_conference_connection_new (second_uuid, "zoom", "second-subject", "issuer", "second@example.org", "Second identity", NULL);
+  g_assert_true (gcal_conference_store_put_connection (f->store, second, NULL));
+  settle ();
+  g_assert_cmpstr (zoom_connect_subtitle (connect), ==, "Connect another Zoom account");
+  g_autoptr (GPtrArray) accounts = group_rows (settings_group (settings, "accounts_group"));
+  g_assert_cmpuint (accounts->len, ==, 2);
+
+  /* Removing every Zoom identity brings the first-account wording back. */
+  for (guint i = 0; i < 2; i++)
+    {
+      const char *uuid = i ? second_uuid : first_uuid;
+      g_assert_true (gcal_conference_store_disconnect (f->store, uuid, NULL));
+      g_assert_true (gcal_conference_store_remove_connection (f->store, uuid, TRUE, NULL));
+    }
+  settle ();
+  g_assert_cmpstr (zoom_connect_subtitle (connect), ==, "Connect a verified conference identity");
+}
 
 static void
 settle (void)
@@ -2376,6 +2450,18 @@ check_owned (Fixture *f, GcalConferenceOwned *owned, gboolean answer, const char
   g_autoptr (GAsyncResult) result = await_result (&pending);
   return gcal_conference_manager_check_owned_finish (f->manager, result, error);
 }
+/* The test calendar's failure text carries a placeholder URL, query and token. */
+static void
+assert_no_backend_text (const GError *error)
+{
+  g_assert_nonnull (error);
+  g_assert_null (strstr (error->message, "example.org"));
+  g_assert_null (strstr (error->message, "http"));
+  g_assert_null (strstr (error->message, "?"));
+  g_assert_null (strstr (error->message, "token"));
+  g_assert_null (strstr (error->message, "example-token-123"));
+  g_assert_null (strstr (error->message, "user@example.com"));
+}
 static void
 check_owned_not_found_vs_unreachable (Fixture *f, gconstpointer unused)
 {
@@ -2395,6 +2481,8 @@ check_owned_not_found_vs_unreachable (Fixture *f, gconstpointer unused)
   /* Its real failures, and offline, stay unreachable. */
   g_assert_null (check_owned (f, alpha, TRUE, NULL, G_IO_ERROR, G_IO_ERROR_FAILED, &error));
   g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
+  /* The backend's own message may carry its URL and a query string. */
+  assert_no_backend_text (error);
   g_clear_error (&error);
   calendars_offline = TRUE;
   g_assert_null (check_owned (f, alpha, TRUE, NULL, 0, 0, &error));
@@ -2422,6 +2510,7 @@ check_owned_not_found_vs_unreachable (Fixture *f, gconstpointer unused)
     {
       g_assert_null (check_owned (f, alpha, TRUE, NULL, failures[i].domain, failures[i].code, &error));
       g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
+      assert_no_backend_text (error);
       g_clear_error (&error);
     }
   /* The original calendar is not available here: unreachable, with no lookup. */
@@ -3947,6 +4036,92 @@ remove_account_outside_settings_dialog (Fixture *f, gconstpointer unused)
   gtk_window_destroy (GTK_WINDOW (window));
   settle ();
 }
+static void
+remove_teams_names_microsoft_account (Fixture *f, gconstpointer unused)
+{
+  g_autoptr (GcalConferenceHttp) http = gcal_test_conference_http_new ();
+  g_autoptr (GcalConferenceWorkstation) workstation = gcal_conference_workstation_new (http, NULL);
+  g_autoptr (GcalConferenceCalendarService) teams = gcal_conference_calendar_service_new ("teams", workstation, TRUE);
+  gcal_conference_manager_add_provider (f->manager, GCAL_CONFERENCE_PROVIDER (teams));
+  add_calendar_account (f, 0, "ms-work", "77", "Work Microsoft", "microsoft365");
+  const char *uuid = "b9e385ba-118a-477a-a2ac-3af877c93bfb";
+  g_autoptr (GcalConferenceConnection) bound = gcal_conference_connection_new (uuid, "teams", "teams-subject", "issuer", "teams@example.org", "Teams", NULL);
+  g_assert_true (gcal_conference_store_put_workstation_connection (f->store, bound, "goa:77", NULL));
+  g_autoptr (GcalConferenceSettings) settings = new_settings (f);
+  GtkWidget *window = present_in_window (settings);
+  GtkWidget *page = open_account_page (settings, uuid);
+  GtkWidget *remove_group = page_child (page, "remove_group");
+  const char *desc = adw_preferences_group_get_description (ADW_PREFERENCES_GROUP (remove_group));
+  g_assert_nonnull (desc);
+  g_assert_nonnull (strstr (desc, "Microsoft"));
+  g_assert_null (strstr (desc, "Google"));
+  GtkWidget *alert = start_remove (window, page);
+  g_assert_cmpstr (adw_alert_dialog_get_heading (ADW_ALERT_DIALOG (alert)), ==, "Remove Microsoft Teams Account?");
+  g_assert_nonnull (strstr (adw_alert_dialog_get_body (ADW_ALERT_DIALOG (alert)), "Your Microsoft account stays in Online Accounts."));
+  g_assert_null (strstr (adw_alert_dialog_get_body (ADW_ALERT_DIALOG (alert)), "Google"));
+  respond_with (alert, "cancel");
+  wait_for_alert_gone (window);
+  close_window (settings, window);
+}
+static void
+meetings_cancel_allows_recheck (Fixture *f, gconstpointer unused)
+{
+  const char *uuid = gcal_conference_connection_get_uuid (f->connection);
+  add_owned (f, "source", "alpha@example.org", "id-alpha", "Alpha", uuid, FALSE);
+  add_owned (f, "source", "beta@example.org", "id-beta", "Beta", uuid, FALSE);
+  g_autoptr (GcalConferenceMeetings) meetings = gcal_conference_meetings_new (f->manager, uuid);
+  gcal_conference_meetings_check_all (meetings);
+  g_assert_true (gcal_conference_meetings_is_busy (meetings));
+  /* Cancelling mid-check must remove cancelled and queued keys from attempted. */
+  gcal_conference_meetings_cancel (meetings);
+  if (gcal_test_calendar_transport.lookup_task)
+    gcal_test_calendar_complete_lookup (NULL);
+  settle ();
+  g_assert_false (gcal_conference_meetings_is_busy (meetings));
+  /* A subsequent check_all() must actually re-run checks for both meetings. */
+  gcal_conference_meetings_check_all (meetings);
+  g_assert_true (gcal_conference_meetings_is_busy (meetings));
+  g_assert_cmpuint (answer_checks (NULL, NULL), ==, 2);
+}
+static void
+meetings_cleanup_finishes_after_leaving_page (Fixture *f, gconstpointer unused)
+{
+  g_autoptr (GcalConferenceProvider) provider = add_local_provider (f, NULL);
+  LocalProvider *local = (LocalProvider *) provider;
+  local->hold_delete = TRUE;
+  const char *uuid = gcal_conference_connection_get_uuid (f->connection);
+  add_owned (f, "source", "beta@example.org", "id-beta", "Beta", uuid, FALSE);
+  g_assert_true (gcal_conference_manager_assign (f->manager, "source:source", uuid, TRUE, NULL));
+  g_autoptr (GcalConferenceSettings) settings = new_settings (f);
+  GtkWidget *window = present_in_window (settings);
+  GtkWidget *page = open_account_page (settings, uuid);
+  g_assert_cmpuint (answer_checks (NULL, NULL), ==, 1);
+  GtkWidget *meetings = open_meetings_page (settings, page);
+  GtkWidget *delete = find_owned_button (meeting_row_titled (meetings, "Beta"), "Delete Meeting…");
+  g_assert_nonnull (delete);
+  g_signal_emit_by_name (delete, "activated");
+  settle ();
+  GtkWidget *alert = find_type (window, ADW_TYPE_ALERT_DIALOG);
+  g_assert_nonnull (alert);
+  respond_with (alert, "delete");
+  wait_for_alert_gone (window);
+  gint64 deadline = g_get_monotonic_time () + 3 * G_TIME_SPAN_SECOND;
+  while (!local->deleting && g_get_monotonic_time () < deadline)
+    g_main_context_iteration (NULL, FALSE);
+  settle ();
+  g_assert_nonnull (local->deleting);
+  /* Leaving the meetings page must not cancel confirmed Zoom cleanup or drop its toast. */
+  g_object_add_weak_pointer (G_OBJECT (meetings), (gpointer *) &meetings);
+  adw_navigation_view_pop (ADW_NAVIGATION_VIEW (dialog_navigation_view (settings)));
+  settle ();
+  g_assert_null (meetings);
+  g_task_return_boolean (G_TASK (g_steal_pointer (&local->deleting)), TRUE);
+  settle ();
+  g_autoptr (GcalConferenceResource) gone = gcal_conference_store_lookup_owned (f->store, "source", "beta@example.org", "", NULL, NULL);
+  g_assert_null (gone);
+  g_assert_nonnull (find_label (GTK_WIDGET (settings), "Zoom meeting deleted. Calendar events and notes were not changed."));
+  close_window (settings, window);
+}
 int
 main (int argc, char **argv)
 {
@@ -4006,6 +4181,7 @@ main (int argc, char **argv)
   g_test_add ("/conference-settings/account-row-subtitle", Fixture, NULL, setup, account_row_subtitle, teardown);
   g_test_add ("/conference-settings/needs-attention-and-sign-in-needed", Fixture, NULL, setup, needs_attention_and_sign_in_needed, teardown);
   g_test_add ("/conference-settings/connect-rows", Fixture, NULL, setup, connect_rows, teardown);
+  g_test_add ("/conference-settings/connect-row-offers-another-account", Fixture, NULL, setup, connect_row_offers_another_zoom_account, teardown);
   g_test_add ("/conference-settings/main-page-capture", Fixture, NULL, setup, main_page_capture, teardown);
   g_test_add ("/conference-settings/main-page-has-no-legacy-groups", Fixture, NULL, setup, main_page_has_no_legacy_groups, teardown);
   g_test_add ("/conference-settings/account-page-use-with-assigns", Fixture, NULL, setup, account_page_use_with_assigns, teardown);
@@ -4074,5 +4250,8 @@ main (int argc, char **argv)
   g_test_add ("/conference-settings/remove-account-unreadable-journal", Fixture, NULL, setup, remove_account_unreadable_journal, teardown);
   g_test_add ("/conference-settings/remove-account-already-running", Fixture, NULL, setup, remove_account_already_running, teardown);
   g_test_add ("/conference-settings/remove-account-outside-settings-dialog", Fixture, NULL, setup, remove_account_outside_settings_dialog, teardown);
+  g_test_add ("/conference-settings/remove-teams-names-microsoft-account", Fixture, NULL, setup, remove_teams_names_microsoft_account, teardown);
+  g_test_add ("/conference-settings/meetings-cancel-allows-recheck", Fixture, NULL, setup, meetings_cancel_allows_recheck, teardown);
+  g_test_add ("/conference-settings/meetings-cleanup-finishes-after-leaving-page", Fixture, NULL, setup, meetings_cleanup_finishes_after_leaving_page, teardown);
   return g_test_run ();
 }

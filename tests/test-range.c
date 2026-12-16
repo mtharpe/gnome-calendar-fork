@@ -19,6 +19,7 @@
  */
 
 #include "gcal-range.h"
+#include "gcal-range-tree.h"
 
 /*********************************************************************************************************************/
 
@@ -299,6 +300,35 @@ range_compare (void)
 
 /*********************************************************************************************************************/
 
+static void
+range_tree_remove_missing_preserves_hits (void)
+{
+  g_autoptr (GcalRangeTree) tree = gcal_range_tree_new ();
+  g_autoptr (GcalRange) range = NULL;
+  g_autoptr (GPtrArray) data = NULL;
+  gint a = 1, b = 2, missing = 3;
+
+  range = gcal_range_new_take (g_date_time_new_utc (2026, 11, 5, 10, 0, 0),
+                               g_date_time_new_utc (2026, 11, 5, 11, 0, 0),
+                               GCAL_RANGE_DEFAULT);
+
+  gcal_range_tree_add_range (tree, range, &a);
+  gcal_range_tree_add_range (tree, range, &b);
+
+  /* Removing absent items must not decrement hits or drop live entries. */
+  gcal_range_tree_remove_data (tree, &missing);
+  gcal_range_tree_remove_range (tree, range, &missing);
+  gcal_range_tree_remove_range (tree, range, &missing);
+
+  data = gcal_range_tree_get_data_at_range (tree, range);
+  g_assert_nonnull (data);
+  g_assert_cmpuint (data->len, ==, 2);
+  g_assert_true (g_ptr_array_find (data, &a, NULL));
+  g_assert_true (g_ptr_array_find (data, &b, NULL));
+}
+
+/*********************************************************************************************************************/
+
 gint
 main (gint   argc,
       gchar *argv[])
@@ -313,6 +343,7 @@ main (gint   argc,
   g_test_add_func ("/range/compare", range_compare);
   g_test_add_func ("/range/calculate-overlap", range_calculate_overlap);
   g_test_add_func ("/range/calculate-overlap-date-only", range_calculate_overlap_date_only);
+  g_test_add_func ("/range-tree/remove-missing-preserves-hits", range_tree_remove_missing_preserves_hits);
 
   return g_test_run ();
 }

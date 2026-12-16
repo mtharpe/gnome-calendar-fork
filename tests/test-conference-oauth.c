@@ -11,8 +11,13 @@ completed (GObject *s, GAsyncResult *r, gpointer p)
 static GAsyncResult *
 await_result (GAsyncResult **r)
 {
-  while (!*r)
-    g_main_context_iteration (NULL, TRUE);
+  gint64 deadline = g_get_monotonic_time () + 15 * G_TIME_SPAN_SECOND;
+  while (!*r && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_nonnull (*r);
   return g_steal_pointer (r);
 }
 
@@ -236,8 +241,13 @@ static char *
 callback_uri (Fixture *f, gboolean wrong_state, gboolean wrong_path)
 {
   TestOAuth *browser = (TestOAuth *) f->oauth;
-  while (!browser->uri)
-    g_main_context_iteration (NULL, TRUE);
+  gint64 deadline = g_get_monotonic_time () + 15 * G_TIME_SPAN_SECOND;
+  while (!browser->uri && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_nonnull (browser->uri);
   g_autoptr (GUri) uri = g_uri_parse (browser->uri, G_URI_FLAGS_NONE, NULL);
   g_autoptr (GHashTable) form = soup_form_decode (g_uri_get_query (uri));
   const char *redirect = g_hash_table_lookup (form, "redirect_uri");
@@ -262,8 +272,13 @@ visit (Fixture *f, const char *uri)
   g_autoptr (SoupMessage) message = soup_message_new ("GET", uri);
   gboolean done = FALSE;
   soup_session_send_and_read_async (f->browser, message, G_PRIORITY_DEFAULT, NULL, browser_finished, &done);
-  while (!done)
-    g_main_context_iteration (NULL, TRUE);
+  gint64 deadline = g_get_monotonic_time () + 15 * G_TIME_SPAN_SECOND;
+  while (!done && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_true (done);
   return soup_message_get_status (message);
 }
 static GcalConferenceConnection *
@@ -496,6 +511,26 @@ teams_reconnect_rejects_changed_tenant_and_personal (Fixture *f, gconstpointer u
     }
 }
 
+static void
+denied_callback_flushes_response (Fixture *f, gconstpointer unused)
+{
+  GAsyncResult *pending = NULL;
+  g_autoptr (GError) error = NULL;
+  g_clear_pointer (&((TestOAuth *) f->oauth)->uri, g_free);
+  gcal_conference_oauth_connect_async (f->oauth, "zoom", NULL, NULL, completed, &pending);
+  g_autofree char *valid = callback_uri (f, FALSE, FALSE);
+  g_autofree char *denied = g_strdup (valid);
+  char *code_param = strstr (denied, "&code=one-use-code");
+  g_assert_nonnull (code_param);
+  *code_param = '\0';
+  g_autofree char *denied_uri = g_strconcat (denied, "&error=access_denied", NULL);
+  g_assert_cmpuint (visit (f, denied_uri), ==, 200);
+  g_autoptr (GAsyncResult) result = await_result (&pending);
+  g_assert_null (gcal_conference_oauth_connect_finish (f->oauth, result, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED);
+  g_assert_cmpuint (f->exchanges, ==, 0);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -508,6 +543,7 @@ main (int argc, char **argv)
   g_test_add ("/oauth/revoked-and-failed-rotation", Fixture, NULL, setup, revoked_refresh_and_failed_rotation, teardown);
   g_test_add ("/oauth/concurrent-reconnect", Fixture, NULL, setup, concurrent_reconnect_is_serialized, teardown);
   g_test_add ("/oauth/denied-scope", Fixture, NULL, setup, denied_scope_is_unavailable, teardown);
+  g_test_add ("/oauth/denied-callback", Fixture, NULL, setup, denied_callback_flushes_response, teardown);
   g_test_add ("/oauth/teams-reconnect-tenant", Fixture, NULL, setup, teams_reconnect_rejects_changed_tenant_and_personal, teardown);
   return g_test_run ();
 }

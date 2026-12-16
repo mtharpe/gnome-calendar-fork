@@ -237,6 +237,63 @@ extract_meeting_url (void)
   gcal_util_extract_meeting_url (TEAMS_SAMPLE_DESCRIPTION, &description, &meeting_url);
   g_assert_cmpstr (description, ==, "");
   g_assert_cmpstr (meeting_url, ==, "https://teams.microsoft.com/meet/12345678912345?p=0AbCdEfGjKLm1nOjTj");
+
+  g_clear_pointer (&description, g_free);
+  g_clear_pointer (&meeting_url, g_free);
+
+  /* Multibyte UTF-8 before Google delimiter and a short URL abutting closing delimiter. */
+  const char *utf8_google =
+    "Café ☕ reunión\n"
+    "-::~:~::~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~::~:~::-\n"
+    "Join: https://meet.google.com/a-b"
+    "-::~:~::~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~::~:~::-";
+  gcal_util_extract_meeting_url (utf8_google, &description, &meeting_url);
+  g_assert_cmpstr (description, ==, "Café ☕ reunión\n");
+  g_assert_cmpstr (meeting_url, ==, "https://meet.google.com/a-b");
+
+  g_clear_pointer (&description, g_free);
+  g_clear_pointer (&meeting_url, g_free);
+
+  /* Multibyte UTF-8 before Teams delimiter and a Teams URL with no trailing newline. */
+  const char *utf8_teams =
+    "Résumé — équipe\n"
+    "________________________________________________________________________________"
+    "Join: https://teams.microsoft.com/meet/123456"
+    "________________________________________________________________________________";
+  gcal_util_extract_meeting_url (utf8_teams, &description, &meeting_url);
+  g_assert_cmpstr (description, ==, "Résumé — équipe\n");
+  g_assert_cmpstr (meeting_url, ==, "https://teams.microsoft.com/meet/123456");
+}
+
+static void
+get_month_name_bounds (void)
+{
+  g_assert_nonnull (gcal_util_get_month_name (0));
+  g_assert_nonnull (gcal_util_get_month_name (11));
+
+#ifndef G_DISABLE_CHECKS
+  g_test_expect_message ("Utils", G_LOG_LEVEL_CRITICAL, "*i >= 0 && i < 12*");
+  g_assert_null (gcal_util_get_month_name (-1));
+  g_test_assert_expected_messages ();
+
+  g_test_expect_message ("Utils", G_LOG_LEVEL_CRITICAL, "*i >= 0 && i < 12*");
+  g_assert_null (gcal_util_get_month_name (12));
+  g_test_assert_expected_messages ();
+#endif
+}
+
+static void
+build_component_null_final_date (void)
+{
+  g_autoptr (GDateTime) start = g_date_time_new_utc (2026, 11, 5, 0, 0, 0);
+  g_autoptr (ECalComponent) comp = gcal_util_build_component_from_details ("All Day", start, NULL);
+  ECalComponentDateTime *dtend;
+
+  g_assert_nonnull (comp);
+  dtend = e_cal_component_get_dtend (comp);
+  g_assert_nonnull (dtend);
+  g_assert_cmpint (i_cal_time_get_day (e_cal_component_datetime_get_value (dtend)), ==, 6);
+  e_cal_component_datetime_free (dtend);
 }
 
 /*********************************************************************************************************************/
@@ -301,6 +358,17 @@ check_recurrence_dialog (gboolean    deleting,
   g_assert_cmpstr (adw_alert_dialog_get_response_label (alert, "all-future"), ==, future_label);
   g_assert_cmpstr (adw_alert_dialog_get_close_response (alert), ==, "cancel");
   g_assert_cmpstr (adw_alert_dialog_get_default_response (alert), ==, "cancel");
+
+  /* Body is a sentence, not a lead-in to the buttons, and explains "future". */
+  g_assert_false (g_str_has_suffix (adw_alert_dialog_get_body (alert), ":"));
+  g_assert_nonnull (strstr (adw_alert_dialog_get_body (alert), "every later one"));
+
+  /* One policy: all responses destructive when deleting, none when modifying. */
+  g_assert_cmpint (adw_alert_dialog_get_response_appearance (alert, "this-only"), ==,
+                   deleting ? ADW_RESPONSE_DESTRUCTIVE : ADW_RESPONSE_DEFAULT);
+  g_assert_cmpint (adw_alert_dialog_get_response_appearance (alert, "all-future"), ==,
+                   deleting ? ADW_RESPONSE_DESTRUCTIVE : ADW_RESPONSE_DEFAULT);
+  g_assert_cmpint (adw_alert_dialog_get_response_appearance (alert, "cancel"), ==, ADW_RESPONSE_DEFAULT);
 
   g_object_unref (alert);
 }
@@ -411,8 +479,15 @@ static void
 notes_style_dropped (void)
 {
   g_autofree gchar *text = notes_text ("<style>p{margin:0}</style>Hi", NULL);
+  g_autofree gchar *self_closing = notes_text ("<script src=\"x\"/>After", NULL);
+  g_autofree gchar *head_with_header = notes_text ("<head><title>T</title></header>skip</head>Body", NULL);
+  g_autofree gchar *case_href = notes_text ("<a title=\"href=https://wrong.example\" HREF=\"https://right.example/p\">Link</a>", NULL);
 
   g_assert_cmpstr (text, ==, "Hi");
+  g_assert_cmpstr (self_closing, ==, "After");
+  g_assert_cmpstr (head_with_header, ==, "Body");
+  g_assert_cmpstr (case_href, ==, "Link (https://right.example/p)");
+  g_assert_null (gcal_util_notes_to_markup ("<style>body { color: red; }"));
 }
 
 static void
@@ -537,6 +612,51 @@ recurrence_question_answers_when_closed (gconstpointer data)
   g_assert_cmpint (answers.mod, ==, how == 2 ? GCAL_RECURRENCE_MOD_THIS_ONLY : GCAL_RECURRENCE_MOD_NONE);
 }
 
+typedef struct
+{
+  guint answers;
+  GcalReplyScope scope;
+  gboolean cancelled;
+} ReplyScopeAnswers;
+
+static void
+reply_scope_answer (GcalReplyScope scope, gboolean cancelled, gpointer data)
+{
+  ReplyScopeAnswers *answers = data;
+  answers->answers++;
+  answers->scope = scope;
+  answers->cancelled = cancelled;
+}
+
+static void
+reply_scope_question_answers_when_closed (gconstpointer data)
+{
+  guint how = GPOINTER_TO_UINT (data);
+  ReplyScopeAnswers answers = { 0, GCAL_REPLY_SCOPE_THIS, FALSE };
+  GtkWindow *window = GTK_WINDOW (adw_window_new ());
+  g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
+  gtk_window_present (window);
+  while (g_main_context_iteration (NULL, FALSE))
+    ;
+  gcal_util_ask_reply_scope (GTK_WIDGET (window), reply_scope_answer, &answers);
+  AdwDialog *dialog = adw_window_get_visible_dialog (ADW_WINDOW (window));
+  g_assert_true (ADW_IS_ALERT_DIALOG (dialog));
+  if (how == 1)
+    adw_dialog_force_close (dialog);
+  else if (how == 2)
+    g_signal_emit_by_name (dialog, "response", "all");
+  gtk_window_destroy (window);
+  for (gint64 end = g_get_monotonic_time () + 500 * G_TIME_SPAN_MILLISECOND; g_get_monotonic_time () < end;)
+    {
+      g_main_context_iteration (NULL, FALSE);
+      g_usleep (1000);
+    }
+  g_assert_cmpuint (answers.answers, ==, 1);
+  g_assert_cmpint (answers.cancelled, ==, how != 2);
+  if (how == 2)
+    g_assert_cmpint (answers.scope, ==, GCAL_REPLY_SCOPE_ALL);
+}
+
 gint
 main (gint   argc,
       gchar *argv[])
@@ -550,12 +670,17 @@ main (gint   argc,
   g_test_add_func ("/utils/extract-human-conference", extract_human_conference);
   g_test_add_func ("/utils/date-time/date_time_from_icaltime", date_time_from_icaltime);
   g_test_add_func ("/utils/misc/extract_meeting_url", extract_meeting_url);
+  g_test_add_func ("/utils/misc/get_month_name_bounds", get_month_name_bounds);
+  g_test_add_func ("/utils/misc/build_component_null_final_date", build_component_null_final_date);
   g_test_add_func ("/utils/misc/calendar-conference", extract_calendar_conference);
   g_test_add_func ("/utils/misc/get_first_weekday", test_first_weekday);
   g_test_add_func ("/utils/recurrence-dialog/two-choices", recurrence_dialog_two_choices);
   g_test_add_data_func ("/utils/recurrence-dialog/answers-when-window-destroyed", GUINT_TO_POINTER (0), recurrence_question_answers_when_closed);
   g_test_add_data_func ("/utils/recurrence-dialog/answers-when-closed", GUINT_TO_POINTER (1), recurrence_question_answers_when_closed);
   g_test_add_data_func ("/utils/recurrence-dialog/answers-once-when-answered", GUINT_TO_POINTER (2), recurrence_question_answers_when_closed);
+  g_test_add_data_func ("/utils/reply-scope-dialog/answers-when-window-destroyed", GUINT_TO_POINTER (0), reply_scope_question_answers_when_closed);
+  g_test_add_data_func ("/utils/reply-scope-dialog/answers-when-closed", GUINT_TO_POINTER (1), reply_scope_question_answers_when_closed);
+  g_test_add_data_func ("/utils/reply-scope-dialog/answers-once-when-answered", GUINT_TO_POINTER (2), reply_scope_question_answers_when_closed);
 
   g_test_add_func ("/utils/notes/plain-ampersand", notes_plain_ampersand);
   g_test_add_func ("/utils/notes/html", notes_html);

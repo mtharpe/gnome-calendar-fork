@@ -162,6 +162,51 @@ static void invalid_plan (Fixture *f, gconstpointer data)
   g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
   g_assert_cmpuint (op->version, ==, 0);
 }
+/* Journaled ICS sets are read back on restart (split_parse_set in the
+ * manager); the store must refuse sets that are not one coherent series, so
+ * a damaged or hostile text never reaches that parser as a plan. */
+static void malformed_split_sets (Fixture *f, gconstpointer data)
+{
+  guint variant = GPOINTER_TO_UINT (data);
+  g_autoptr (GcalConferenceOperation) op = split (FALSE);
+  const char *other = "BEGIN:VEVENT\r\nUID:other\r\nRECURRENCE-ID:20261126T150000Z\r\nDTSTART:20261126T150000Z\r\nEND:VEVENT\r\n";
+  const char *orphan = "BEGIN:VEVENT\r\nUID:original\r\nRECURRENCE-ID:20261112T150000Z\r\nDTSTART:20261112T150000Z\r\nEND:VEVENT\r\n";
+  g_autofree char *text = NULL;
+  switch (variant)
+    {
+    case 0: g_free (op->split_before_set_ics); op->split_before_set_ics = g_strdup ("this is not an iCalendar object"); break;
+    case 1: g_free (op->split_future_set_ics); op->split_future_set_ics = g_strdup ("BEGIN:VEVENT\r\nDTSTART:20261119T150000Z\r\nEND:VEVENT\r\n"); break; /* No UID. */
+    case 2: g_free (op->split_past_set_ics); op->split_past_set_ics = g_strdup ("\x01\x02\xff\xfe not text"); break;
+    case 3: /* Oversized garbage, 1 MiB. */
+      g_free (op->split_future_set_ics); op->split_future_set_ics = g_malloc (1 << 20);
+      memset (op->split_future_set_ics, 'X', (1 << 20) - 1); op->split_future_set_ics[(1 << 20) - 1] = '\0'; break;
+    case 4: /* The same meeting twice. */
+      text = g_strconcat (FUTURE, FUTURE, NULL); g_free (op->split_future_set_ics); op->split_future_set_ics = set (text); break;
+    case 5: /* Two UIDs in one set. */
+      text = g_strconcat (FUTURE, other, NULL); g_free (op->split_future_set_ics); op->split_future_set_ics = set (text); break;
+    case 6: /* An exclusion rule is not supported. */
+      text = g_strdup ("BEGIN:VEVENT\r\nUID:future-plan\r\nDTSTART:20261119T150000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEXRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n");
+      g_free (op->split_future_set_ics); op->split_future_set_ics = set (text); break;
+    case 7: /* More actions than any split plans. */
+      {
+        GVariantBuilder array;
+        g_autoptr (GVariant) first = g_variant_get_child_value (op->split_actions, 0);
+        g_variant_builder_init (&array, G_VARIANT_TYPE ("aa{sv}"));
+        for (guint i = 0; i < 4097; i++) g_variant_builder_add_value (&array, first);
+        g_variant_unref (op->split_actions); op->split_actions = g_variant_ref_sink (g_variant_builder_end (&array));
+      }
+      break;
+    case 8: /* The past series must keep the source UID. */
+      text = g_strdup ("BEGIN:VEVENT\r\nUID:someone-else\r\nDTSTART:20261105T150000Z\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT\r\n");
+      g_free (op->split_past_set_ics); op->split_past_set_ics = set (text); break;
+    case 9: /* An override with no series master. */
+      g_free (op->split_before_set_ics); op->split_before_set_ics = set (orphan); break;
+    }
+  g_autoptr (GError) error = NULL;
+  g_assert_false (gcal_conference_store_save_operation (f->store, op, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
+  g_assert_cmpuint (op->version, ==, 0);
+}
 static void nullable_plan_and_legacy_defaults (Fixture *f, gconstpointer data)
 {
   g_autoptr (GcalConferenceOperation) op = split (FALSE);
@@ -380,11 +425,17 @@ static void receipt_action_route (Fixture *f, gconstpointer data)
   else { g_assert_true (saved); g_assert_no_error (error); }
 }
 
+static void
+count_store_changed (GcalConferenceStore *store, gpointer data)
+{
+  (*(guint *) data)++;
+}
+
 static void independent_resource_identity (Fixture *f, gconstpointer data)
 {
   guint variant = GPOINTER_TO_UINT (data);
   g_autoptr (GcalConferenceOperation) op = split (FALSE);
-  if (variant != 1 && variant != 5)
+  if (variant != 1 && variant != 5 && variant != 6)
     { g_free (op->resource->remote_id); op->resource->remote_id = g_strdup (op->previous_resource->remote_id); }
   g_free (op->resource->connection_uuid); op->resource->connection_uuid = g_strdup ("a9e385ba-118a-477a-a2ac-3af877c93bfb");
   g_free (op->connection_uuid); op->connection_uuid = g_strdup (op->resource->connection_uuid);
@@ -393,23 +444,28 @@ static void independent_resource_identity (Fixture *f, gconstpointer data)
   if (variant == 3) { g_free (op->resource->provider_id); op->resource->provider_id = g_strdup ("teams"); }
   if (variant == 4) { g_free (op->resource->owner_issuer); op->resource->owner_issuer = g_strdup ("different-organization"); }
   seed (f, op);
-  if (variant == 1 || variant == 5)
+  if (variant == 1 || variant == 5 || variant == 6)
     {
+      guint changed = 0;
+      gulong sig = g_signal_connect (f->store, "changed", G_CALLBACK (count_store_changed), &changed);
       g_autoptr (GcalConferenceOperation) other = gcal_conference_operation_new ();
-      other->source_uid = g_strdup ("other-calendar"); other->event_uid = g_strdup ("other-event"); other->recurrence_id = g_strdup ("");
+      other->source_uid = g_strdup ("other-calendar"); other->event_uid = g_strdup ("other-event");
+      other->recurrence_id = g_strdup (variant == 6 ? "20261112T150000Z" : "");
       other->desired_ics = g_strdup ("BEGIN:VEVENT\r\nUID:other-event\r\nDTSTART:20261105T150000Z\r\nDTEND:20261105T160000Z\r\nEND:VEVENT\r\n");
       other->resource = gcal_conference_resource_copy (op->resource);
       g_free (other->resource->connection_uuid); other->resource->connection_uuid = g_strdup (CONNECTION);
       if (variant == 5) { g_free (other->resource->owner_subject); other->resource->owner_subject = g_strdup ("unrelated-host"); }
       g_assert_true (gcal_conference_store_save_operation (f->store, other, NULL));
       g_assert_true (gcal_conference_store_commit_saved (f->store, other, NULL));
+      g_assert_cmpuint (changed, ==, 1);
+      g_signal_handler_disconnect (f->store, sig);
       other->state = GCAL_CONFERENCE_OPERATION_DONE; g_assert_true (gcal_conference_store_save_operation (f->store, other, NULL));
     }
   g_assert_true (gcal_conference_store_save_operation (f->store, op, NULL));
   op->split_action_index = 1;
   g_autoptr (GError) error = NULL;
   gboolean committed = gcal_conference_store_commit_split_future (f->store, op, ACTUAL, &error);
-  if (variant < 2)
+  if (variant < 2 || variant == 6)
     {
       g_assert_false (committed); g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT);
       g_assert_false (op->split_future_committed); g_assert_false (op->calendar_committed);
@@ -514,6 +570,7 @@ int main (int argc, char **argv)
   g_test_add ("/split-store/progress-removes-past", Fixture, GINT_TO_POINTER (TRUE), setup, progress, teardown);
   g_test_add ("/split-store/no-ordinary-commit", Fixture, NULL, setup, ordinary_commit_rejects_split, teardown);
   for (guint i = 0; i < 13; i++) { g_autofree char *path = g_strdup_printf ("/split-store/invalid-plan/%u", i); g_test_add (path, Fixture, GUINT_TO_POINTER (i), setup, invalid_plan, teardown); }
+  for (guint i = 0; i < 10; i++) { g_autofree char *path = g_strdup_printf ("/split-store/malformed-sets/%u", i); g_test_add (path, Fixture, GUINT_TO_POINTER (i), setup, malformed_split_sets, teardown); }
   g_test_add ("/split-store/nullable-plan-and-legacy-defaults", Fixture, NULL, setup, nullable_plan_and_legacy_defaults, teardown);
   g_test_add ("/split-store/immutable-plan", Fixture, NULL, setup, immutable_plan, teardown);
   g_test_add ("/split-store/no-false-completion", Fixture, NULL, setup, no_false_completion, teardown);
@@ -532,7 +589,7 @@ int main (int argc, char **argv)
   g_test_add ("/split-store/route-mismatch/no-resource-bound", Fixture, GUINT_TO_POINTER (1), setup, receipt_action_route, teardown);
   g_test_add ("/split-store/route-mismatch/calendar-resource-unbound", Fixture, GUINT_TO_POINTER (2), setup, receipt_action_route, teardown);
   g_test_add ("/split-store/calendar-resource-bound", Fixture, GUINT_TO_POINTER (3), setup, receipt_action_route, teardown);
-  for (guint i = 0; i < 6; i++)
+  for (guint i = 0; i < 7; i++)
     { g_autofree char *path = g_strdup_printf ("/split-store/resource-independence/%u", i); g_test_add (path, Fixture, GUINT_TO_POINTER (i), setup, independent_resource_identity, teardown); }
   return g_test_run ();
 }

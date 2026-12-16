@@ -5,6 +5,7 @@
 
   Manage your schedule, with video meetings built in
 
+
 </div>
 
 Calendar is an unofficial fork of [GNOME Calendar](https://gitlab.gnome.org/GNOME/gnome-calendar).
@@ -26,74 +27,158 @@ project: please report problems with this fork here, not upstream.
 - **Recurring meetings and "this and future" edits.** Changing one occurrence
   onward splits the series on the server and keeps the conference link of each
   part consistent.
-- **Invitation replies (RSVP).** Accept, decline or answer "maybe" to invitations
-  from the event popover, with the reply saved to the calendar server.
+- **Invitation replies (RSVP) and unanswered Inbox.** Accept, decline or answer
+  "maybe" from the event popover or the header-bar Invitation Inbox, with
+  accurate multi-backend RSVP tracking (Google, CalDAV, EWS, Microsoft 365) and
+  distinct grid styling for pending, tentative and declined invitations.
   Declined meetings can be hidden.
 - **Reminder snooze.** A bundled GNOME Shell extension adds snooze actions to
-  Calendar reminder notifications (until 5 minutes before the start, at the start,
-  or for a chosen delay). It supports GNOME Shell 50 and 51.
+  Calendar reminder notifications (5 minutes before start, at start, 15 minutes,
+  or a custom delay). It supports GNOME Shell 50 and 51.
 
 Details, restrictions and the security model: [docs/development/custom-calendar.md](docs/development/custom-calendar.md).
 
 ## Installation
 
+### Requirements
+
+On each machine where you install Calendar:
+
+- **Flatpak** installed, with Flathub available for the `org.gnome.Platform//51` runtime:
+  ```sh
+  flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+  ```
+- For the combined installer (`install.sh`, app + reminder snooze extension):
+  - **GNOME Shell 50 or 51** (checked against the extension's `metadata.json`).
+  - Standard desktop tools on the host: `python3`, `flatpak`, `gnome-shell`, `gnome-extensions`, `gsettings`, and `readlink`.
+  - Run `install.sh` **directly on the desktop host as your regular user** — never as `root`/`sudo`, and never through a container host wrapper (`distrobox-host-exec`, `host-spawn`, or `flatpak-spawn`).
+- If you do not run GNOME Shell 50/51 (or do not want the extension), install the standalone `.flatpak` file instead. Reminder notifications still work and fall back to the built-in **Snooze 10 min** button.
+
+### Build profiles (which bundle to pick)
+
+| Profile | Flatpak App ID | Behavior | Where it comes from |
+|---|---|---|---|
+| `public` | `io.github.mtharpe.gnome_calendar` | Installs side by side with stock GNOME Calendar; uses the Hatter blue calendar icon. | GitHub Releases or source build |
+| `development` | `io.github.mtharpe.gnome_calendar.Devel` | Preview build with a striped icon; installs alongside `public` and stock Calendar. | GitHub Releases or source build |
+| `private` (alias `release`) | `org.gnome.Calendar` | Drop-in replacement for the user Flatpak of stock GNOME Calendar. | Source / Sprite build only (never published on GitHub Releases) |
+
+See [docs/development/app-ids.md](docs/development/app-ids.md) for full identity details.
+
+### Option 1: Install from a GitHub Release (recommended)
+
 Releases are published on this repository's
 [Releases page](https://github.com/mtharpe/gnome-calendar-fork/releases). Each release
-has a `public` and a `development` build. For everyday use, download
-`gnome-calendar-custom-public.tar.xz`: it holds the Flatpak bundle, the reminder
-extension and an installer. Check it against `SHA256SUMS-public.txt`, then:
+includes `public` and `development` archives.
+
+1. Download `gnome-calendar-custom-public.tar.xz` and `SHA256SUMS-public.txt` from the release.
+2. Verify the archive checksum, unpack it, and run the installer as your normal user:
+   ```sh
+   sha256sum --check --ignore-missing SHA256SUMS-public.txt
+   tar xf gnome-calendar-custom-public.tar.xz
+   cd gnome-calendar-custom
+   ./install.sh
+   ```
+   `install.sh` verifies every file in `bundle.json` (SHA-256 checksums, extension archive integrity, and GNOME Shell version compatibility), installs or updates the Flatpak for your user, installs and enables `calendar-reminder-snooze@mtharpe.github.io`, and removes retired legacy extension UUIDs.
+3. **Sign out and back in** so GNOME Shell loads the new or updated reminder extension. The Flatpak app itself is ready to launch immediately.
+4. Verify the installation:
+   ```sh
+   flatpak info --user io.github.mtharpe.gnome_calendar
+   gnome-extensions info calendar-reminder-snooze@mtharpe.github.io
+   ```
+5. Launch from the GNOME app grid (look for the Hatter blue Calendar icon) or run:
+   ```sh
+   flatpak run io.github.mtharpe.gnome_calendar
+   ```
+
+**App only (without the GNOME Shell extension):** download `calendar-public.flatpak` from the release and install or upgrade it in place:
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS-public.txt
-tar xf gnome-calendar-custom-public.tar.xz
-cd gnome-calendar-custom
-./install.sh        # as your user, not with sudo
+flatpak kill io.github.mtharpe.gnome_calendar 2>/dev/null || true
+flatpak install --user -y --noninteractive --reinstall --bundle calendar-public.flatpak
 ```
 
-`install.sh` installs the app for your user (it refuses to run as root),
-installs and enables the reminder extension, and removes the extension's older
-copies. Sign out and back in so GNOME Shell loads the extension.
+**Preview builds:** follow the same steps with `gnome-calendar-custom-development.tar.xz` and `SHA256SUMS-development.txt` (installs as `io.github.mtharpe.gnome_calendar.Devel`, with a striped icon).
 
-The app installs as `io.github.mtharpe.gnome_calendar`, side by side with the
-stock GNOME Calendar (`org.gnome.Calendar`), which it does not replace. In the app
-grid it is also called "Calendar"; tell the two apart by this fork's Hatter blue calendar icon.
-Start it from the app grid or with:
+**Updating an existing installation:** download the newer release tarball and re-run `./install.sh`. It stops any running Calendar Flatpak instance, upgrades the Flatpak and extension in place without deleting your calendars, settings, or saved conferencing connections (`~/.var/app/<app-id>/`), and refreshes desktop/icon caches. Sign out and back in after updating to reload the Shell extension.
+
+### Automatic Flatpak upgrades (`flatpak update` / GNOME Software)
+
+Every passing `main` build also updates a GPG-signed Flatpak OSTree repository on GitHub Pages (`https://mtharpe.github.io/gnome-calendar-fork/`). Add the remote once and switch/install from it (preserving `~/.var/app/io.github.mtharpe.gnome_calendar/`):
 
 ```sh
-flatpak run io.github.mtharpe.gnome_calendar
+flatpak remote-add --user --if-not-exists gnome-calendar-fork https://mtharpe.github.io/gnome-calendar-fork/gnome-calendar.flatpakrepo
+flatpak install --user -y --reinstall gnome-calendar-fork io.github.mtharpe.gnome_calendar
 ```
 
-To install only the app, without the reminder extension, use the release's
-`calendar-public.flatpak`:
+After that, `flatpak update --user io.github.mtharpe.gnome_calendar` (or GNOME Software) upgrades Calendar automatically. *(If you also use the GNOME Shell reminder snooze extension, re-run `./install.sh` from a release tarball whenever the extension itself changes.)*
+
+### Option 2: Build a bundle on a Fly.io Sprite and install on any machine
+
+This is the recommended way to build from a commit — and the only way to build the `private` (`org.gnome.Calendar`) drop-in bundle — without installing build dependencies on your desktop machine. Full Sprite setup notes are in [tools/sprite/README.md](tools/sprite/README.md).
+
+1. Set your Fly.io organisation name and initialize the Sprite once:
+   ```sh
+   export SPRITE_ORG=<your-fly-org>
+   tools/sprite/sprite.sh setup
+   ```
+2. Send the commit you want to build (for example `main`) and run the build (`public`, `development`, or `private`):
+   ```sh
+   tools/sprite/sprite.sh send main
+   tools/sprite/sprite.sh run --keep private
+   ```
+   When it finishes, the last lines print the exact bundle path on the Sprite, e.g. `/srv/src/gnome-calendar/dist/release-XXXXXX/gnome-calendar-custom.tar.xz`.
+3. Fetch the bundle archive to your machine and release the Sprite lease:
+   ```sh
+   tools/sprite/sprite.sh fetch /srv/src/gnome-calendar/dist/release-XXXXXX/gnome-calendar-custom.tar.xz > gnome-calendar-custom.tar.xz
+   tools/sprite/sprite.sh release
+   ```
+4. Copy `gnome-calendar-custom.tar.xz` to any target machine (e.g. via `scp` or USB drive), extract it, and run `./install.sh` on the host desktop as your regular user:
+   ```sh
+   tar xf gnome-calendar-custom.tar.xz
+   cd gnome-calendar-custom
+   ./install.sh
+   ```
+   Sign out and back in to load the updated GNOME Shell extension.
+
+### Option 3: Build in a local development container
+
+`./build.sh` builds the Flatpak and combined release archive with `flatpak-builder` against the GNOME 51 SDK from Flathub. Run it inside a development container (`toolbox`, `distrobox`, or similar with `flatpak` and `flatpak-builder` installed):
 
 ```sh
-flatpak install --user calendar-public.flatpak
+./build.sh                          # development: io.github.mtharpe.gnome_calendar.Devel
+CALENDAR_PROFILE=public ./build.sh  # public:      io.github.mtharpe.gnome_calendar
+CALENDAR_PROFILE=private ./build.sh # private:     org.gnome.Calendar (drop-in)
 ```
 
-Remove it with `flatpak uninstall --user io.github.mtharpe.gnome_calendar`, and
-the extension with `gnome-extensions uninstall calendar-reminder-snooze@mtharpe.github.io`.
+Each run writes a new `dist/release-XXXXXX/` folder containing `calendar.flatpak` and `gnome-calendar-custom.tar.xz` (set `CALENDAR_RELEASE_DIR=/path/to/dir` to pick the output directory). Exit the container back to the host desktop (or copy `gnome-calendar-custom.tar.xz` to another machine), extract it, and run `./install.sh` on the host as your normal user.
 
-The `development` build (`gnome-calendar-custom-development.tar.xz`) installs a
-preview as `io.github.mtharpe.gnome_calendar.Devel`, with a striped icon, next to
-both; it is meant for testing, not daily use.
+### First-time setup after installing
 
-## Building from source
+1. **Calendar accounts:** Calendar reads your Google, Microsoft, and CalDAV calendars from **GNOME Settings → Online Accounts** (Evolution Data Server).
+2. **Video conferencing:** Open Calendar → **Preferences → Conferencing** to connect a Zoom account (normal web sign-in, SSO supported) or assign Google Meet to a calendar account, and optionally pick a default conference service per calendar account.
+3. **Reminder snooze extension:** After signing out and back in, confirm `calendar-reminder-snooze@mtharpe.github.io` is enabled (`gnome-extensions list --enabled`). Reminder notifications will show a **Snooze ▾** button with `5 min before`, `At start`, `15 min`, and `Custom…`.
 
-`./build.sh` builds the Flatpak and the combined release archive with
-`flatpak-builder` against the GNOME SDK from Flathub. It runs inside a
-development container (toolbox, distrobox or similar, with `flatpak` and
-`flatpak-builder` installed in it) or in CI:
+### Uninstalling
+
+Remove the Flatpak app for the profile you installed:
 
 ```sh
-./build.sh                          # development app, io.github.mtharpe.gnome_calendar.Devel
-CALENDAR_PROFILE=public ./build.sh  # public app, io.github.mtharpe.gnome_calendar
+flatpak uninstall --user io.github.mtharpe.gnome_calendar        # public
+flatpak uninstall --user io.github.mtharpe.gnome_calendar.Devel  # development
+flatpak uninstall --user org.gnome.Calendar                      # private drop-in
 ```
 
-Each run writes a new `dist/release-XXXXXX/` folder (random suffix) holding
-`calendar.flatpak` and the release archive `gnome-calendar-custom.tar.xz`; set
-`CALENDAR_RELEASE_DIR` to choose the folder instead. The test suite runs on
-GitHub Actions (`.github/workflows/tests.yml`); see [HACKING.md](HACKING.md) for the coding
-style and [docs/development](docs/development) for design notes.
+Remove the GNOME Shell reminder extension:
+
+```sh
+gnome-extensions uninstall calendar-reminder-snooze@mtharpe.github.io
+```
+
+Per-app user data (settings and local conferencing state) is stored under `~/.var/app/<app-id>/`; remove that directory only if you want to erase local app data as well.
+
+## Development and testing
+
+The official test suite runs on CircleCI (`.circleci/config.yml`); see [HACKING.md](HACKING.md) for the coding style and [docs/development](docs/development) for design notes.
 
 ## Reporting bugs
 

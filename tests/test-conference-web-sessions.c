@@ -36,7 +36,8 @@ remove_tree (GFile *file)
 static void
 isolated_cookie_jars (void)
 {
-  g_autofree char *path = g_dir_make_tmp ("calendar-web-XXXXXX", NULL);
+  g_autofree char *base = g_dir_make_tmp ("calendar-web-XXXXXX", NULL);
+  g_autofree char *path = g_build_filename (base, "profiles", NULL);
   g_autoptr (GFile) root = g_file_new_for_path (path);
   g_autoptr (GError) error = NULL;
   g_autoptr (GcalConferenceWebSessions) sessions = gcal_conference_web_sessions_new (root, &error);
@@ -71,21 +72,46 @@ isolated_cookie_jars (void)
   g_assert_false (webkit_network_session_get_persistent_credential_storage_enabled (a));
   gcal_conference_web_sessions_release (sessions, first);
   gcal_conference_web_sessions_release (sessions, second);
+  /* A session still held elsewhere could recreate files after a purge, so the
+   * profile must survive until the live session is gone. */
+  gcal_conference_web_sessions_clear_async (sessions, first, NULL, completed, &pending);
+  g_autoptr (GAsyncResult) refused = await_result (&pending);
+  g_assert_false (gcal_conference_web_sessions_clear_finish (sessions, refused, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT);
+  g_clear_error (&error);
+  g_autofree char *kept = g_build_filename (path, first, NULL);
+  g_assert_true (g_file_test (kept, G_FILE_TEST_IS_DIR));
+  g_clear_object (&again);
+  g_clear_object (&a);
+  cookies = NULL;
   gcal_conference_web_sessions_clear_async (sessions, first, NULL, completed, &pending);
   g_autoptr (GAsyncResult) cleared = await_result (&pending);
   g_assert_true (gcal_conference_web_sessions_clear_finish (sessions, cleared, &error));
   g_assert_no_error (error);
+  /* Removing the account also removes its cookie database and profile. */
+  g_autofree char *profile_path = g_build_filename (path, first, NULL);
+  g_autofree char *cookie_path = g_build_filename (profile_path, "data", "cookies.sqlite", NULL);
+  g_assert_false (g_file_test (cookie_path, G_FILE_TEST_EXISTS));
+  g_assert_false (g_file_test (profile_path, G_FILE_TEST_EXISTS));
+  g_autofree char *other_path = g_build_filename (path, second, NULL);
+  g_assert_true (g_file_test (other_path, G_FILE_TEST_IS_DIR));
+  /* A fresh session for the same identity starts with no cookies. */
+  g_autoptr (WebKitNetworkSession) fresh = gcal_conference_web_sessions_acquire (sessions, first, &error);
+  g_assert_no_error (error);
+  cookies = webkit_network_session_get_cookie_manager (fresh);
   webkit_cookie_manager_get_cookies (cookies, "https://zoom.us/", NULL, completed, &pending);
   g_autoptr (GAsyncResult) empty_result = await_result (&pending);
   GList *empty = webkit_cookie_manager_get_cookies_finish (cookies, empty_result, &error);
   g_assert_no_error (error);
   g_assert_null (empty);
   remove_tree (root);
+  g_rmdir (base);
 }
 static void
 reject_unsafe_profiles (void)
 {
-  g_autofree char *path = g_dir_make_tmp ("calendar-web-XXXXXX", NULL);
+  g_autofree char *base = g_dir_make_tmp ("calendar-web-XXXXXX", NULL);
+  g_autofree char *path = g_build_filename (base, "profiles", NULL);
   g_autoptr (GFile) root = g_file_new_for_path (path);
   g_autoptr (GError) error = NULL;
   g_autoptr (GcalConferenceWebSessions) sessions = gcal_conference_web_sessions_new (root, &error);
@@ -109,6 +135,24 @@ reject_unsafe_profiles (void)
   g_assert_nonnull (error);
   g_clear_error (&error);
   remove_tree (root);
+  g_rmdir (base);
+}
+static void
+rejects_shared_parent (void)
+{
+  g_autofree char *parent = g_dir_make_tmp ("calendar-web-shared-XXXXXX", NULL);
+  g_autofree char *path = g_build_filename (parent, "profiles", NULL);
+  g_autoptr (GFile) root = g_file_new_for_path (path);
+  g_autoptr (GFile) directory = g_file_new_for_path (parent);
+  g_autoptr (GcalConferenceWebSessions) sessions = NULL;
+  g_autoptr (GError) error = NULL;
+
+  g_assert_cmpint (g_chmod (parent, 0777), ==, 0);
+  sessions = gcal_conference_web_sessions_new (root, &error);
+  g_assert_null (sessions);
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE);
+  g_chmod (parent, 0700);
+  remove_tree (directory);
 }
 static void
 ancestor_alias_shares_lease (void)
@@ -141,5 +185,6 @@ main (int argc, char **argv)
   g_test_add_func ("/web-sessions/isolation-and-clear", isolated_cookie_jars);
   g_test_add_func ("/web-sessions/unsafe-paths", reject_unsafe_profiles);
   g_test_add_func ("/web-sessions/ancestor-alias-lease", ancestor_alias_shares_lease);
+  g_test_add_func ("/conference-web-sessions/rejects-shared-parent", rejects_shared_parent);
   return g_test_run ();
 }

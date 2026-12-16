@@ -10,6 +10,22 @@ case "$profile" in development|public|private|release) ;; *) echo "profile: deve
 [ "$(id -u)" = 0 ] || { echo 'run as root: sudo bash run.sh' >&2; exit 1; }
 [ -n "${SPRITE_LEASE:-}" ] && [ -n "${SPRITE_TOKEN:-}" ] || { echo 'start it with tools/sprite/sprite.sh run' >&2; exit 2; }
 bash "$SPRITE_LEASE" ready "$SPRITE_TOKEN" "running $profile" || exit $?
+hb_interval=${SPRITE_HEARTBEAT_INTERVAL:-300}
+hb_pid=
+stop_heartbeat() {
+    if [ -n "$hb_pid" ]; then
+        kill "$hb_pid" 2>/dev/null || true
+        wait "$hb_pid" 2>/dev/null || true
+        hb_pid=
+    fi
+}
+trap stop_heartbeat EXIT
+(
+    while sleep "$hb_interval"; do
+        bash "$SPRITE_LEASE" check "$SPRITE_TOKEN" "running $profile" >/dev/null 2>&1 || exit 0
+    done
+) </dev/null >/dev/null 2>&1 &
+hb_pid=$!
 # CALENDAR_CI=1 skips the container checks and keeps the builder log on the terminal; FLATPAK_BWRAP is the /proc workaround;
 # UTC again in case the image reset it.
 export CALENDAR_CI=1 CALENDAR_CONTAINER_STATE=/srv/state FLATPAK_BWRAP=/srv/bwrap-wrap.py CALENDAR_PROFILE="$profile"

@@ -633,6 +633,63 @@ event_invitation_series_delta_preserves_other_guests (void)
 }
 
 static void
+event_invitation_series_delta_deduplicates_master (void)
+{
+  g_autoptr (ECalComponent) component = e_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:dup-master@example.org\r\nDTSTAMP:20261109T120000Z\r\n"
+    "DTSTART:20261110T150000Z\r\nDTEND:20261110T160000Z\r\n"
+    "ORGANIZER:mailto:alice@example.org\r\n"
+    "ATTENDEE:mailto:bob@example.org\r\n"
+    "ATTENDEE:mailto:BOB@example.org\r\n"
+    "END:VEVENT\r\n");
+  g_autoptr (GcalEvent) master = gcal_event_new (NULL, component, NULL);
+  g_autoptr (ECalComponent) before_comp = e_cal_component_new_from_string (STUB_EVENT);
+  g_autoptr (GcalEvent) before = gcal_event_new (NULL, before_comp, NULL);
+  g_autoptr (GcalEvent) edited = gcal_event_new_from_event (before);
+  const char *added[] = { "carol@example.org", NULL };
+  g_autoptr (GError) error = NULL;
+
+  g_assert_true (gcal_event_set_invitees (edited, added, "alice@example.org", NULL));
+  g_assert_true (gcal_event_apply_invitee_changes (master, before, edited, "alice@example.org", &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (g_list_model_get_n_items (gcal_event_get_attendees (master)), ==, 2);
+}
+
+static void
+event_compare_no_truncation (void)
+{
+  /* Events with same start whose duration differs by >35.8 minutes (>INT32_MAX us). */
+  g_autoptr (GcalEvent) short_ev = create_event_for_string (
+    EVENT_STRING_FOR_DATE (":20261110T100000Z", ":20261110T110000Z"), NULL);
+  g_autoptr (GcalEvent) long_ev = create_event_for_string (
+    EVENT_STRING_FOR_DATE (":20261110T100000Z", ":20261110T120000Z"), NULL);
+  /* Events >100 years apart (>INT32_MAX seconds). */
+  g_autoptr (GcalEvent) near_future = create_event_for_string (
+    EVENT_STRING_FOR_DATE (":20300101T000000Z", ":20300101T010000Z"), NULL);
+  g_autoptr (GcalEvent) far_future = create_event_for_string (
+    EVENT_STRING_FOR_DATE (":21500101T000000Z", ":21500101T010000Z"), NULL);
+  time_t now = 1793872800; /* 2026-11-05 */
+
+  g_assert_cmpint (gcal_event_compare (short_ev, long_ev), <, 0);
+  g_assert_cmpint (gcal_event_compare (long_ev, short_ev), >, 0);
+  g_assert_cmpint (gcal_event_compare_with_current (near_future, far_future, now), <, 0);
+  g_assert_cmpint (gcal_event_compare_with_current (far_future, near_future, now), >, 0);
+}
+
+static void
+event_recurrence_rdate_only_returns_null (void)
+{
+  g_autoptr (ECalComponent) comp = e_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:rdate@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "DTSTART:20261105T100000Z\r\nDTEND:20261105T110000Z\r\n"
+    "RDATE:20261112T100000Z\r\nEND:VEVENT\r\n");
+
+  g_assert_nonnull (comp);
+  g_assert_true (e_cal_component_has_recurrences (comp));
+  g_assert_null (gcal_recurrence_parse_recurrence_rules (comp));
+}
+
+static void
 event_invitation_preserves_metadata_and_resources (void)
 {
   g_autoptr (ECalComponent) component = e_cal_component_new_from_string (
@@ -749,6 +806,9 @@ main (gint   argc,
   g_test_add_func ("/event/invitations/invalid-atomic", event_invitation_rejects_invalid_atomically);
   g_test_add_func ("/event/invitations/preserve", event_invitation_preserves_metadata_and_resources);
   g_test_add_func ("/event/invitations/series-delta", event_invitation_series_delta_preserves_other_guests);
+  g_test_add_func ("/event/invitations/series-delta-deduplicates", event_invitation_series_delta_deduplicates_master);
+  g_test_add_func ("/event/compare/no-truncation", event_compare_no_truncation);
+  g_test_add_func ("/event/recurrence/rdate-only-null", event_recurrence_rdate_only_returns_null);
   g_test_add_func ("/event/sequence/setters-do-not-bump", event_sequence_setters_do_not_bump);
   g_test_add_func ("/event/sequence/new-event-zero", event_sequence_new_event_zero);
   g_test_add_func ("/event/sequence/time-change-plus-one", event_sequence_time_change_plus_one);

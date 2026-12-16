@@ -57,12 +57,21 @@ gcal_stub_calendar_get_property (GObject *object, guint id, GValue *value, GPara
     G_OBJECT_CLASS (gcal_stub_calendar_parent_class)->get_property (object, id, value, pspec);
 }
 
+static gboolean
+gcal_stub_calendar_is_read_only (GcalCalendar *self)
+{
+  return GPOINTER_TO_INT (g_object_get_data (G_OBJECT (self), "test-read-only"));
+}
+
 static void
 gcal_stub_calendar_class_init (GcalStubCalendarClass *klass)
 {
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
   object_class->get_property = gcal_stub_calendar_get_property;
   g_object_class_override_property (object_class, 1, "read-only");
+
+  GCAL_CALENDAR_CLASS (klass)->is_read_only = gcal_stub_calendar_is_read_only;
 }
 
 static void

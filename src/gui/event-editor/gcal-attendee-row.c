@@ -59,12 +59,19 @@ on_copy_email_cb (GSimpleAction *action,
                   gpointer       user_data)
 {
   GcalAttendeeRow *self = GCAL_ATTENDEE_ROW (user_data);
+  GdkDisplay *display;
+  GdkClipboard *clipboard;
+  g_autofree gchar *email = NULL;
 
-  GdkDisplay *display = gtk_widget_get_display (GTK_WIDGET (self));
-  GdkClipboard *clipboard = gdk_display_get_clipboard (display);
+  if (!self->attendee)
+    return;
 
-  g_autofree const gchar *email =
-    gcal_util_get_email_from_mailto_uri (gcal_event_attendee_get_uri (self->attendee));
+  email = gcal_util_get_email_from_mailto_uri (gcal_event_attendee_get_uri (self->attendee));
+  if (!email || !*email)
+    return;
+
+  display = gtk_widget_get_display (GTK_WIDGET (self));
+  clipboard = gdk_display_get_clipboard (display);
 
   gdk_clipboard_set_text (clipboard, email);
 }
@@ -104,9 +111,12 @@ set_up_row_title_and_subtitle (GcalAttendeeRow *self)
       if (delegator_email)
         g_string_append_printf (title, " (%s)", delegator_email);
 
-      g_autofree const gchar *delegated_to = gcal_util_get_email_from_mailto_uri (gcal_event_attendee_get_delegated_to (self->attendee));
-      subtitle = g_string_new (gettext ("Delegated to: "));
-      g_string_append (subtitle, delegated_to);
+      g_autofree gchar *delegated_to = gcal_util_get_email_from_mailto_uri (gcal_event_attendee_get_delegated_to (self->attendee));
+      if (delegated_to && *delegated_to)
+        {
+          subtitle = g_string_new (gettext ("Delegated to: "));
+          g_string_append (subtitle, delegated_to);
+        }
     }
 
   adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self), title->str);
@@ -135,7 +145,6 @@ gcal_attendee_row_finalize (GObject *object)
 {
   GcalAttendeeRow *self = GCAL_ATTENDEE_ROW (object);
 
-  g_clear_object (&self->gesture_click);
   g_clear_object (&self->action_group);
 
   G_OBJECT_CLASS (gcal_attendee_row_parent_class)->finalize (object);
@@ -145,7 +154,11 @@ static void
 gcal_attendee_row_dispose (GObject *object)
 {
   GcalAttendeeRow *self = GCAL_ATTENDEE_ROW (object);
+
   g_clear_pointer (&self->context_menu, gtk_widget_unparent);
+  g_clear_object (&self->attendee);
+
+  gtk_widget_dispose_template (GTK_WIDGET (self), GCAL_TYPE_ATTENDEE_ROW);
 
   G_OBJECT_CLASS (gcal_attendee_row_parent_class)->dispose (object);
 }
@@ -162,8 +175,9 @@ gcal_attendee_row_set_property (GObject      *object,
     {
     case PROP_ATTENDEE:
       g_assert (self->attendee == NULL);
-      self->attendee = g_value_get_object (value);
-      set_up_row_content (self);
+      g_set_object (&self->attendee, g_value_get_object (value));
+      if (self->attendee)
+        set_up_row_content (self);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);

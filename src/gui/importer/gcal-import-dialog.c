@@ -100,6 +100,14 @@ update_default_calendar (GcalImportDialog *self)
 }
 
 static void
+update_import_button_sensitivity (GcalImportDialog *self)
+{
+  GcalCalendar *calendar = gcal_calendar_combo_row_get_calendar (self->calendar_combo_row);
+
+  gtk_widget_set_sensitive (self->import_button, calendar != NULL);
+}
+
+static void
 set_up_calendars (GcalImportDialog *self)
 {
   GcalContext *context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
@@ -113,7 +121,9 @@ set_up_calendars (GcalImportDialog *self)
 
   adw_combo_row_set_model (ADW_COMBO_ROW (self->calendar_combo_row), calendars);
   update_default_calendar (self);
+  update_import_button_sensitivity (self);
 
+  g_signal_connect_object (self->calendar_combo_row, "notify::calendar", G_CALLBACK (update_import_button_sensitivity), self, G_CONNECT_SWAPPED);
   g_signal_connect_object (manager, "notify::default-calendar", G_CALLBACK (update_default_calendar), self, G_CONNECT_SWAPPED);
 }
 
@@ -169,9 +179,14 @@ set_up_files_list (GcalImportDialog *self,
                    GList            *list)
 {
   gint n_files = 0;
-  gboolean has_multiple = list->next != NULL;
+  gboolean has_multiple;
 
   GCAL_ENTRY;
+
+  if (!list)
+    GCAL_RETURN ();
+
+  has_multiple = list->next != NULL;
 
   for (GList *iter = list; iter != NULL; iter = iter->next)
     {
@@ -199,9 +214,12 @@ on_events_created_cb (GObject      *source_object,
 
   GCAL_ENTRY;
 
-  self = GCAL_IMPORT_DIALOG (user_data);
+  self = GCAL_IMPORT_DIALOG (source_object);
 
   g_task_propagate_boolean (G_TASK (result), &error);
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    GCAL_RETURN ();
+
   if (error)
     g_warning ("Error creating events: %s", error->message);
 
@@ -252,6 +270,7 @@ on_import_button_clicked_cb (GtkButton        *button,
                              GcalImportDialog *self)
 {
   g_autoptr (GTask) task = NULL;
+  GcalCalendar *calendar;
   ImportData *import_data;
   ECalClient *client;
   GSList *slist = NULL;
@@ -260,7 +279,9 @@ on_import_button_clicked_cb (GtkButton        *button,
 
   GCAL_ENTRY;
 
-  g_assert (gcal_calendar_combo_row_get_calendar (self->calendar_combo_row) != NULL);
+  calendar = gcal_calendar_combo_row_get_calendar (self->calendar_combo_row);
+  if (!calendar)
+    GCAL_RETURN ();
 
   slist = NULL;
   for (l = self->rows; l; l = l->next)
@@ -294,18 +315,26 @@ on_import_button_clicked_cb (GtkButton        *button,
   if (!slist)
     GCAL_RETURN ();
 
+  client = gcal_calendar_get_client (calendar);
+  if (!client)
+    {
+      g_slist_free_full (slist, g_object_unref);
+      g_slist_free_full (zones, g_object_unref);
+      GCAL_RETURN ();
+    }
+
+  g_cancellable_cancel (self->cancellable);
+  g_clear_object (&self->cancellable);
   self->cancellable = g_cancellable_new ();
 
   gtk_widget_set_sensitive (GTK_WIDGET (self), FALSE);
-
-  client = gcal_calendar_get_client (gcal_calendar_combo_row_get_calendar (self->calendar_combo_row));
 
   import_data = g_new0 (ImportData, 1);
   import_data->client = g_object_ref (client);
   import_data->components = g_slist_reverse (slist);
   import_data->zones = g_slist_reverse (zones);
 
-  task = g_task_new (NULL, self->cancellable, on_events_created_cb, self);
+  task = g_task_new (self, self->cancellable, on_events_created_cb, NULL);
   g_task_set_task_data (task, import_data, import_data_free);
   g_task_set_source_tag (task, on_import_button_clicked_cb);
   g_task_run_in_thread (task, import_data_thread);
@@ -352,12 +381,20 @@ gcal_import_dialog_constructed (GObject *object)
 }
 
 static void
-gcal_import_dialog_finalize (GObject *object)
+gcal_import_dialog_dispose (GObject *object)
 {
   GcalImportDialog *self = (GcalImportDialog *)object;
 
   g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
+
+  G_OBJECT_CLASS (gcal_import_dialog_parent_class)->dispose (object);
+}
+
+static void
+gcal_import_dialog_finalize (GObject *object)
+{
+  GcalImportDialog *self = (GcalImportDialog *)object;
 
   g_clear_pointer (&self->rows, g_list_free);
 
@@ -373,6 +410,7 @@ gcal_import_dialog_class_init (GcalImportDialogClass *klass)
   g_type_ensure (GCAL_TYPE_CALENDAR_COMBO_ROW);
 
   object_class->constructed = gcal_import_dialog_constructed;
+  object_class->dispose = gcal_import_dialog_dispose;
   object_class->finalize = gcal_import_dialog_finalize;
 
   gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/calendar/ui/gui/importer/gcal-import-dialog.ui");

@@ -21,8 +21,10 @@ G_DECLARE_FINAL_TYPE (GcalFadingLabel, gcal_fading_label, GCAL, FADING_LABEL, Gt
 const gchar *gcal_fading_label_get_text  (GcalFadingLabel *self);
 void         gcal_fading_label_set_text  (GcalFadingLabel *self,
                                           const gchar     *label);
-gfloat       gcal_fading_label_get_align (GcalFadingLabel *self);
-void         gcal_fading_label_set_align (GcalFadingLabel *self,
-                                          gfloat           align);
+gfloat       gcal_fading_label_get_align         (GcalFadingLabel *self);
+void         gcal_fading_label_set_align         (GcalFadingLabel *self,
+                                                  gfloat           align);
+void         gcal_fading_label_set_strikethrough (GcalFadingLabel *self,
+                                                  gboolean         strikethrough);
 
 G_END_DECLS

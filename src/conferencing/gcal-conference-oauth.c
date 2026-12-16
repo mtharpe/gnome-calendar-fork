@@ -32,7 +32,7 @@ typedef struct
   GcalConferenceTokens *tokens;
   char *state, *verifier, *redirect;
   char *identity_subject, *identity_email, *identity_name;
-  guint timeout_id;
+  GSource *timeout_source;
   gulong cancel_id;
   gboolean consumed, done, refresh, committing, locked;
 } OAuthFlow;
@@ -100,14 +100,14 @@ flow_stop (GTask *task)
 {
   OAuthFlow *flow = g_task_get_task_data (task);
   GCancellable *cancel = g_task_get_cancellable (task);
-  if (flow->timeout_id)
+  if (flow->timeout_source)
     {
-      g_source_remove (flow->timeout_id);
-      flow->timeout_id = 0;
+      g_source_destroy (flow->timeout_source);
+      g_clear_pointer (&flow->timeout_source, g_source_unref);
     }
   if (cancel && flow->cancel_id)
     {
-      g_signal_handler_disconnect (cancel, flow->cancel_id);
+      g_cancellable_disconnect (cancel, flow->cancel_id);
       flow->cancel_id = 0;
     }
   if (flow->server)
@@ -122,6 +122,11 @@ flow_stop (GTask *task)
 static void
 flow_free (OAuthFlow *flow)
 {
+  if (flow->timeout_source)
+    {
+      g_source_destroy (flow->timeout_source);
+      g_clear_pointer (&flow->timeout_source, g_source_unref);
+    }
   config_free (flow->config);
   g_clear_object (&flow->server);
   g_clear_object (&flow->network);
@@ -188,7 +193,11 @@ on_timeout (gpointer data)
 {
   GTask *task = data;
   OAuthFlow *flow = g_task_get_task_data (task);
-  flow->timeout_id = 0;
+  if (flow->timeout_source)
+    {
+      g_source_destroy (flow->timeout_source);
+      g_clear_pointer (&flow->timeout_source, g_source_unref);
+    }
   if (!flow->committing)
     fail_flow (task, G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "Conference sign-in timed out");
   return G_SOURCE_REMOVE;
@@ -239,10 +248,12 @@ response_object (GcalConferenceHttpResponse *response, JsonParser *parser)
   GBytes *body = gcal_conference_http_response_get_body (response);
   gsize size;
   const char *data = g_bytes_get_data (body, &size);
-  if (!json_parser_load_from_data (parser, data, size, NULL) ||
-      !JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+  if (!json_parser_load_from_data (parser, data, size, NULL))
     return NULL;
-  return json_node_get_object (json_parser_get_root (parser));
+  JsonNode *root = json_parser_get_root (parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT (root))
+    return NULL;
+  return json_node_get_object (root);
 }
 static void
 on_credentials_stored (GObject *source, GAsyncResult *result, gpointer data)
@@ -464,19 +475,38 @@ on_token (GObject *source, GAsyncResult *result, gpointer data)
     }
   gcal_conference_http_send_async (priv->http, request, flow->network, on_identity, g_object_ref (task));
 }
+typedef struct
+{
+  char *data;
+  gsize size;
+} ScrubbedBuffer;
+static void
+scrubbed_buffer_free (gpointer user_data)
+{
+  ScrubbedBuffer *buf = user_data;
+  if (buf->data)
+    {
+      explicit_bzero (buf->data, buf->size);
+      g_free (buf->data);
+    }
+  g_free (buf);
+}
 static void
 exchange (GTask *task, const char *code)
 {
   OAuthFlow *flow = g_task_get_task_data (task);
   GcalConferenceOAuthPrivate *priv = gcal_conference_oauth_get_instance_private (g_task_get_source_object (task));
-  g_autofree char *form = code ? soup_form_encode ("grant_type", "authorization_code", "client_id", flow->config->client_id,
-                                                   "code", code, "redirect_uri", flow->redirect, "code_verifier", flow->verifier, NULL)
-                               : soup_form_encode ("grant_type", "refresh_token", "client_id", flow->config->client_id,
-                                                   "refresh_token", flow->tokens->refresh_token, NULL);
-  g_autoptr (GBytes) body = g_bytes_new (form, strlen (form));
+  char *form = code ? soup_form_encode ("grant_type", "authorization_code", "client_id", flow->config->client_id,
+                                        "code", code, "redirect_uri", flow->redirect, "code_verifier", flow->verifier, NULL)
+                    : soup_form_encode ("grant_type", "refresh_token", "client_id", flow->config->client_id,
+                                        "refresh_token", flow->tokens->refresh_token, NULL);
+  gsize form_len = strlen (form);
+  ScrubbedBuffer *buf = g_new (ScrubbedBuffer, 1);
+  buf->data = form;
+  buf->size = form_len;
+  g_autoptr (GBytes) body = g_bytes_new_with_free_func (form, form_len, scrubbed_buffer_free, buf);
   g_autoptr (GcalConferenceHttpRequest) request = gcal_conference_http_request_new (
       "POST", flow->config->token_uri, NULL, "application/x-www-form-urlencoded", body, NULL);
-  explicit_bzero (form, strlen (form));
   gcal_conference_http_send_async (priv->http, request, flow->network, on_token, g_object_ref (task));
 }
 static gboolean
@@ -488,6 +518,13 @@ same_state (const char *a, const char *b)
   for (gsize i = 0; a[i]; i++)
     difference |= (guchar) a[i] ^ (guchar) b[i];
   return difference == 0;
+}
+static gboolean
+deny_on_context (gpointer data)
+{
+  GTask *task = data;
+  fail_flow (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Conference sign-in was not authorized");
+  return G_SOURCE_REMOVE;
 }
 static void
 on_callback (SoupServer *server, SoupServerMessage *message, const char *path, GHashTable *query, gpointer data)
@@ -525,7 +562,12 @@ on_callback (SoupServer *server, SoupServerMessage *message, const char *path, G
   const char *text = "You can return to Calendar.";
   soup_server_message_set_response (message, "text/plain", SOUP_MEMORY_STATIC, text, strlen (text));
   if (denied)
-    fail_flow (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Conference sign-in was not authorized");
+    {
+      GSource *source = g_idle_source_new ();
+      g_source_set_callback (source, deny_on_context, g_object_ref (task), g_object_unref);
+      g_source_attach (source, g_task_get_context (task));
+      g_source_unref (source);
+    }
   else
     exchange (task, code);
 }
@@ -577,11 +619,11 @@ new_flow (GcalConferenceOAuth *self, const char *provider, gpointer tag, GCancel
       return task;
     }
   if (cancel)
-    flow->cancel_id = g_signal_connect_object (cancel, "cancelled", G_CALLBACK (on_cancelled), task, 0);
+    flow->cancel_id = g_cancellable_connect (cancel, G_CALLBACK (on_cancelled), g_object_ref (task), g_object_unref);
   GSource *timer = g_timeout_source_new (priv->timeout_ms);
   g_source_set_callback (timer, on_timeout, g_object_ref (task), g_object_unref);
-  flow->timeout_id = g_source_attach (timer, g_task_get_context (task));
-  g_source_unref (timer);
+  g_source_attach (timer, g_task_get_context (task));
+  flow->timeout_source = timer;
   return task;
 }
 static GcalConferenceConnection *

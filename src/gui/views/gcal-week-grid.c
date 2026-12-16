@@ -391,10 +391,6 @@ recalculate_layout_blocks (GcalWeekGrid *self)
       GcalRange *event_range;
 
       event = g_list_model_get_item (G_LIST_MODEL (self->sort_model), i);
-
-      if (!event)
-        continue;
-
       g_assert (GCAL_IS_EVENT (event));
 
       if (!gcal_event_overlaps (event, range))
@@ -553,17 +549,24 @@ on_click_gesture_pressed_cb (GtkGestureClick *click_gesture,
                              GcalWeekGrid    *self)
 {
   gdouble minute_height;
-  gint column_width;
+  gdouble column_width;
+  gint width;
+  gint height;
   gint column;
   gint minute;
 
-  g_assert (self->selection.start == -1);
-  g_assert (self->selection.end == -1);
+  if (self->selection.start != -1 || self->selection.end != -1)
+    gcal_week_grid_clear_marks (self);
 
-  minute_height = (gdouble) gtk_widget_get_height (GTK_WIDGET (self)) / GCAL_MINUTES_PER_DAY;
-  column_width = floor (gtk_widget_get_width (GTK_WIDGET (self)) / GCAL_N_WEEKDAYS);
-  column = (gint) x / column_width;
-  minute = y / minute_height;
+  width = gtk_widget_get_width (GTK_WIDGET (self));
+  height = gtk_widget_get_height (GTK_WIDGET (self));
+  if (width <= 0 || height <= 0)
+    return;
+
+  minute_height = (gdouble) height / GCAL_MINUTES_PER_DAY;
+  column_width = (gdouble) width / GCAL_N_WEEKDAYS;
+  column = CLAMP ((gint) floor (x / column_width), 0, GCAL_N_WEEKDAYS - 1);
+  minute = CLAMP ((gint) (y / minute_height), 0, GCAL_MINUTES_PER_DAY - 1);
   minute = minute - (minute % 30);
 
   self->selection.start = (column * GCAL_MINUTES_PER_DAY + minute) / 30;
@@ -572,6 +575,15 @@ on_click_gesture_pressed_cb (GtkGestureClick *click_gesture,
   gtk_widget_set_visible (self->selection.widget, TRUE);
 
   gtk_event_controller_set_propagation_phase (self->motion_controller, GTK_PHASE_BUBBLE);
+}
+
+static void
+on_click_gesture_cancel_cb (GtkGesture       *gesture,
+                            GdkEventSequence *sequence,
+                            GcalWeekGrid     *self)
+{
+  gcal_week_grid_clear_marks (self);
+  gtk_event_controller_set_propagation_phase (self->motion_controller, GTK_PHASE_NONE);
 }
 
 static void
@@ -588,12 +600,17 @@ on_motion_controller_motion_cb (GtkEventControllerMotion *motion_controller,
                                 GcalWeekGrid             *self)
 {
   gdouble minute_height;
+  gint height;
   gint column;
   gint minute;
 
-  minute_height = (gdouble) gtk_widget_get_height (GTK_WIDGET (self)) / GCAL_MINUTES_PER_DAY;
-  column = self->selection.start * 30 / GCAL_MINUTES_PER_DAY;
-  minute = y / minute_height;
+  height = gtk_widget_get_height (GTK_WIDGET (self));
+  if (self->selection.start == -1 || height <= 0)
+    return;
+
+  minute_height = (gdouble) height / GCAL_MINUTES_PER_DAY;
+  column = CLAMP (self->selection.start * 30 / GCAL_MINUTES_PER_DAY, 0, GCAL_N_WEEKDAYS - 1);
+  minute = CLAMP ((gint) (y / minute_height), 0, GCAL_MINUTES_PER_DAY - 1);
   minute = minute - (minute % 30);
 
   self->selection.end = (column * GCAL_MINUTES_PER_DAY + minute) / 30;
@@ -618,16 +635,25 @@ on_click_gesture_released_cb (GtkGestureClick *click_gesture,
   gdouble minute_height;
   gdouble local_x;
   gdouble local_y;
+  gint height;
   gint column;
   gint minute;
   gint start_cell;
   gint end_cell;
 
+  height = gtk_widget_get_height (GTK_WIDGET (self));
+  if (self->selection.start == -1 || height <= 0)
+    {
+      gcal_week_grid_clear_marks (self);
+      gtk_event_controller_set_propagation_phase (self->motion_controller, GTK_PHASE_NONE);
+      return;
+    }
+
   ltr = gtk_widget_get_direction (GTK_WIDGET (self)) != GTK_TEXT_DIR_RTL;
 
-  minute_height = (gdouble) gtk_widget_get_height (GTK_WIDGET (self)) / GCAL_MINUTES_PER_DAY;
-  column = self->selection.start * 30 / GCAL_MINUTES_PER_DAY;
-  minute = y / minute_height;
+  minute_height = (gdouble) height / GCAL_MINUTES_PER_DAY;
+  column = CLAMP (self->selection.start * 30 / GCAL_MINUTES_PER_DAY, 0, GCAL_N_WEEKDAYS - 1);
+  minute = CLAMP ((gint) (y / minute_height), 0, GCAL_MINUTES_PER_DAY - 1);
   minute = minute - (minute % 30);
 
   self->selection.end = (column * GCAL_MINUTES_PER_DAY + minute) / 30;
@@ -655,12 +681,12 @@ on_click_gesture_released_cb (GtkGestureClick *click_gesture,
     }
   else
     {
-      guint rtl_start_cell, rtl_end_cell, rtl_column;
+      gint rtl_start_cell, rtl_end_cell, rtl_column;
 
-      /* Fix the minute */
+      /* Mirror the swapped cell range to the RTL column */
       rtl_column = GCAL_N_WEEKDAYS - 1 - column;
       rtl_start_cell = start_cell + (rtl_column - column) * 48;
-      rtl_end_cell = (rtl_column * GCAL_MINUTES_PER_DAY + minute) / 30;
+      rtl_end_cell = end_cell + (rtl_column - column) * 48;
 
       start = gcal_date_time_add_floating_minutes (week_start, rtl_start_cell * 30);
       end = gcal_date_time_add_floating_minutes (week_start, (rtl_end_cell + 1) * 30);
@@ -687,12 +713,18 @@ get_dnd_cell (GcalWeekGrid *self,
               gdouble       y)
 {
   gdouble column_width, cell_height;
+  gint width, height;
   gint column, row;
 
-  column_width = gtk_widget_get_width (GTK_WIDGET (self)) / (float) GCAL_N_WEEKDAYS;
-  cell_height = gtk_widget_get_height (GTK_WIDGET (self)) / 48.0;
-  column = floor (x / column_width);
-  row = y / cell_height;
+  width = gtk_widget_get_width (GTK_WIDGET (self));
+  height = gtk_widget_get_height (GTK_WIDGET (self));
+  if (width <= 0 || height <= 0)
+    return 0;
+
+  column_width = width / (float) GCAL_N_WEEKDAYS;
+  cell_height = height / 48.0;
+  column = CLAMP ((gint) floor (x / column_width), 0, GCAL_N_WEEKDAYS - 1);
+  row = CLAMP ((gint) (y / cell_height), 0, 47);
 
   return column * 48 + row;
 }
@@ -772,7 +804,7 @@ on_drop_target_drop_cb (GtkDropTarget *drop_target,
 
   GCAL_ENTRY;
 
-  if (!G_VALUE_HOLDS (value, GCAL_TYPE_EVENT_WIDGET))
+  if (!value || !G_VALUE_HOLDS (value, GCAL_TYPE_EVENT_WIDGET))
     GCAL_RETURN (FALSE);
 
   cell = get_dnd_cell (self, x, y);
@@ -842,7 +874,12 @@ on_drop_target_motion_cb (GtkDropTarget *drop_target,
 
   self->dnd.cell = get_dnd_cell (self, x, y);
   value = gtk_drop_target_get_value (drop_target);
+  if (!value || !G_VALUE_HOLDS (value, GCAL_TYPE_EVENT_WIDGET))
+    GCAL_RETURN (0);
+
   event_widget = g_value_get_object (value);
+  if (!event_widget)
+    GCAL_RETURN (0);
 
   start = gcal_event_widget_get_date_start (event_widget);
   end = gcal_event_widget_get_date_end (event_widget);
@@ -859,6 +896,13 @@ gcal_week_grid_dispose (GObject *object)
 {
   GcalWeekGrid *self = GCAL_WEEK_GRID (object);
 
+  if (self->sort_model)
+    g_signal_handlers_disconnect_by_func (self->sort_model, events_changed_cb, self);
+  if (self->filter_model)
+    gtk_filter_list_model_set_model (self->filter_model, NULL);
+  g_clear_object (&self->sort_model);
+  g_clear_object (&self->filter_model);
+
   g_clear_pointer (&self->layout_blocks, g_ptr_array_unref);
   g_clear_pointer (&self->dnd.widget, gtk_widget_unparent);
   g_clear_pointer (&self->now_strip, gtk_widget_unparent);
@@ -873,8 +917,6 @@ gcal_week_grid_finalize (GObject *object)
   GcalWeekGrid *self = GCAL_WEEK_GRID (object);
 
   gcal_clear_date_time (&self->active_date);
-  g_clear_object (&self->filter_model);
-  g_clear_object (&self->sort_model);
 
   G_OBJECT_CLASS (gcal_week_grid_parent_class)->finalize (object);
 }
@@ -1077,6 +1119,7 @@ gcal_week_grid_size_allocate (GtkWidget *widget,
   for (size_t block_index = 0; block_index < self->layout_blocks->len; block_index++)
     {
       g_autoptr (GDateTime) block_range_start = NULL;
+      g_autoptr (GDateTime) local_block_start = NULL;
       LayoutBlock *layout_block = NULL;
       double block_column_width;
       int block_weekday;
@@ -1086,8 +1129,10 @@ gcal_week_grid_size_allocate (GtkWidget *widget,
       g_assert (layout_block->columns != NULL);
 
       block_range_start = gcal_range_get_start (layout_block->range);
-      block_weekday = gcal_date_time_compare_date (block_range_start, week_start);
-      g_assert (block_weekday >= 0 && block_weekday < 7);
+      local_block_start = g_date_time_to_local (block_range_start);
+      block_weekday = CLAMP (gcal_date_time_compare_date (local_block_start, week_start),
+                             0,
+                             GCAL_N_WEEKDAYS - 1);
 
       block_column_width = column_width / (double) layout_block->columns->len - 1;
 
@@ -1253,6 +1298,7 @@ gcal_week_grid_init (GcalWeekGrid *self)
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click_gesture), GDK_BUTTON_PRIMARY);
   g_signal_connect (click_gesture, "pressed", G_CALLBACK (on_click_gesture_pressed_cb), self);
   g_signal_connect (click_gesture, "released", G_CALLBACK (on_click_gesture_released_cb), self);
+  g_signal_connect (click_gesture, "cancel", G_CALLBACK (on_click_gesture_cancel_cb), self);
   gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (click_gesture));
 
   self->motion_controller = gtk_event_controller_motion_new ();

@@ -555,6 +555,120 @@ event_text (ECalComponent *event)
   return i_cal_component_as_ical_string (e_cal_component_get_icalcomponent (event));
 }
 
+static GcalConferenceSeriesSplit *
+split_unchanged_or_moved (ECalComponent *master, ECalComponent *before, ECalComponent *desired, GError **error)
+{
+  GSList *source = g_slist_append (NULL, master);
+  GcalConferenceSeriesSplit *plan = gcal_conference_series_split_new (source, before, desired, "future@example.org", zone, NULL,
+                                                                      i_cal_timezone_get_utc_timezone (), error);
+  g_slist_free (source);
+  return plan;
+}
+
+/* A daily 09:00 New York series crosses the fall-back night (2026-11-01): the
+ * UTC time of its meetings shifts by an hour and an excluded day sits before
+ * the cut. Past and future must still add up to the source, exactly. */
+static void
+split_across_fall_back_with_exdate (void)
+{
+  g_autoptr (ECalComponent) master = component (";TZID=America/New_York:20261030T090000", ";TZID=America/New_York:20261030T100000",
+    "RRULE:FREQ=DAILY;COUNT=6\r\nEXDATE;TZID=America/New_York:20261031T090000\r\n");
+  g_autoptr (ECalComponent) before = selected (master, "RECURRENCE-ID:20261102T140000Z", "20261102T090000", "20261102T100000");
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceSeriesSplit) plan = split_unchanged_or_moved (master, before, before, &error);
+
+  g_assert_no_error (error); g_assert_nonnull (plan);
+  g_assert_false (plan->whole_series);
+  assert_union (plan);
+  g_autoptr (GHashTable) past = expand (plan->past), future = expand (plan->future);
+  g_assert_cmpuint (g_hash_table_size (past), ==, 2);
+  g_assert_true (g_hash_table_contains (past, "20261030T130000Z"));  /* EDT */
+  g_assert_true (g_hash_table_contains (past, "20261101T140000Z"));  /* EST */
+  g_assert_false (g_hash_table_contains (past, "20261031T130000Z")); /* excluded */
+  g_assert_cmpuint (g_hash_table_size (future), ==, 3);
+  g_assert_true (g_hash_table_contains (future, "20261102T140000Z"));
+  g_assert_true (g_hash_table_contains (future, "20261103T140000Z"));
+  g_assert_true (g_hash_table_contains (future, "20261104T140000Z"));
+}
+
+/* Moving the future series to another zone keeps the history before the cut,
+ * with its excluded day, and puts the later meetings on the new zone's clock. */
+static void
+split_with_timezone_change_keeps_history (void)
+{
+  g_autoptr (ECalComponent) master = component (";TZID=America/New_York:20261030T090000", ";TZID=America/New_York:20261030T100000",
+    "RRULE:FREQ=DAILY;COUNT=6\r\nEXDATE;TZID=America/New_York:20261031T090000\r\n");
+  g_autoptr (ECalComponent) before = selected (master, "RECURRENCE-ID:20261102T140000Z", "20261102T090000", "20261102T100000");
+  g_autoptr (ECalComponent) desired = copy_event (before);
+  replace_time (desired, I_CAL_DTSTART_PROPERTY, "DTSTART;TZID=Europe/Berlin:20261102T160000");
+  replace_time (desired, I_CAL_DTEND_PROPERTY, "DTEND;TZID=Europe/Berlin:20261102T170000");
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceSeriesSplit) plan = split_unchanged_or_moved (master, before, desired, &error);
+
+  g_assert_no_error (error); g_assert_nonnull (plan);
+  g_autoptr (GHashTable) past = expand (plan->past), future = expand (plan->future);
+  g_assert_cmpuint (g_hash_table_size (past), ==, 2);
+  g_assert_true (g_hash_table_contains (past, "20261030T130000Z"));
+  g_assert_true (g_hash_table_contains (past, "20261101T140000Z"));
+  g_assert_cmpuint (g_hash_table_size (future), ==, 3);
+  /* 16:00 in Berlin (CET) is 15:00Z. */
+  g_assert_true (g_hash_table_contains (future, "20261102T150000Z"));
+  g_assert_true (g_hash_table_contains (future, "20261103T150000Z"));
+  g_assert_true (g_hash_table_contains (future, "20261104T150000Z"));
+  g_autofree char *future_text = event_text (g_ptr_array_index (plan->future, 0));
+  g_assert_nonnull (strstr (future_text, "TZID=Europe/Berlin"));
+}
+
+/* An all-day series with an excluded day and an extra date: both are kept on
+ * the side of the cut they belong to, as dates and not as instants. */
+static void
+all_day_split_keeps_exdate_and_rdate (void)
+{
+  g_autoptr (ECalComponent) master = component (";VALUE=DATE:20261101", ";VALUE=DATE:20261102",
+    "RRULE:FREQ=DAILY;COUNT=6\r\nEXDATE;VALUE=DATE:20261103\r\nRDATE;VALUE=DATE:20261110\r\n");
+  g_autoptr (ECalComponent) before = selected (master, "RECURRENCE-ID;VALUE=DATE:20261105", "20261105", "20261106");
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceSeriesSplit) plan = split_unchanged_or_moved (master, before, before, &error);
+
+  g_assert_no_error (error); g_assert_nonnull (plan);
+  g_assert_false (plan->whole_series);
+  assert_union (plan);
+  g_autoptr (GHashTable) past = expand (plan->past), future = expand (plan->future);
+  g_assert_cmpuint (g_hash_table_size (past), ==, 3);
+  g_assert_true (g_hash_table_contains (past, "20261101"));
+  g_assert_true (g_hash_table_contains (past, "20261102"));
+  g_assert_true (g_hash_table_contains (past, "20261104"));
+  g_assert_false (g_hash_table_contains (past, "20261103"));
+  g_assert_cmpuint (g_hash_table_size (future), ==, 3);
+  g_assert_true (g_hash_table_contains (future, "20261105"));
+  g_assert_true (g_hash_table_contains (future, "20261106"));
+  g_assert_true (g_hash_table_contains (future, "20261110"));
+}
+
+/* An excluded and an extra date written in UTC on a New York series (a server
+ * may normalise them so) split by the instant they name, across DST. */
+static void
+split_with_utc_rdate_and_exdate_on_zoned_series (void)
+{
+  g_autoptr (ECalComponent) master = component (";TZID=America/New_York:20261030T090000", ";TZID=America/New_York:20261030T100000",
+    "RRULE:FREQ=DAILY;COUNT=5\r\nEXDATE:20261103T140000Z\r\nRDATE:20261110T140000Z\r\n");
+  g_autoptr (ECalComponent) before = selected (master, "RECURRENCE-ID:20261102T140000Z", "20261102T090000", "20261102T100000");
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceSeriesSplit) plan = split_unchanged_or_moved (master, before, before, &error);
+
+  g_assert_no_error (error); g_assert_nonnull (plan);
+  assert_union (plan);
+  g_autoptr (GHashTable) past = expand (plan->past), future = expand (plan->future);
+  g_assert_cmpuint (g_hash_table_size (past), ==, 3);
+  g_assert_true (g_hash_table_contains (past, "20261030T130000Z"));
+  g_assert_true (g_hash_table_contains (past, "20261031T130000Z"));
+  g_assert_true (g_hash_table_contains (past, "20261101T140000Z"));
+  g_assert_cmpuint (g_hash_table_size (future), ==, 2);
+  g_assert_true (g_hash_table_contains (future, "20261102T140000Z"));
+  g_assert_false (g_hash_table_contains (future, "20261103T140000Z"));
+  g_assert_true (g_hash_table_contains (future, "20261110T140000Z"));
+}
+
 static void
 fixed_time_reminder_needs_review (gconstpointer data)
 {
@@ -1196,9 +1310,38 @@ cancelled_prefix_keeps_history (gconstpointer data)
   else g_assert_cmpuint (count_lines (past, "RDATE:20261103T150000Z"), ==, 1);
 }
 
+static void
+floating_split_preserves_floating_and_strips_override_rrule (void)
+{
+  g_autoptr (ECalComponent) master = component (":20261105T090000", ":20261105T100000", "RRULE:FREQ=DAILY;UNTIL=20261110\r\n");
+  g_autoptr (ECalComponent) override = component (":20261107T093000", ":20261107T103000", "RECURRENCE-ID:20261107T090000\r\nLOCATION:Room 9\r\n");
+  g_autoptr (ECalComponent) desired = copy_event (override);
+  ICalProperty *rrule = i_cal_property_new_from_string ("RRULE:FREQ=DAILY;COUNT=2");
+  i_cal_component_take_property (e_cal_component_get_icalcomponent (desired), rrule);
+  GSList *source = g_slist_append (g_slist_append (NULL, master), override);
+  g_autoptr (GError) error = NULL;
+  ICalTimezone *ny = i_cal_timezone_get_builtin_timezone ("America/New_York");
+  g_autoptr (GcalConferenceSeriesSplit) plan = gcal_conference_series_split_new (source, override, desired, "future@example.org", zone, NULL, ny, &error);
+  g_slist_free (source);
+  g_assert_no_error (error);
+  g_assert_nonnull (plan);
+  g_assert_cmpuint (plan->past->len, ==, 1);
+  g_assert_cmpuint (plan->future->len, ==, 2);
+  g_autofree char *past_master = event_text (g_ptr_array_index (plan->past, 0));
+  g_assert_nonnull (strstr (past_master, "UNTIL=20261107T085959"));
+  g_assert_null (strstr (past_master, "UNTIL=20261107T085959Z"));
+  g_autofree char *future_master = event_text (g_ptr_array_index (plan->future, 0));
+  g_assert_null (strstr (future_master, "TZID="));
+  g_autofree char *future_override = event_text (g_ptr_array_index (plan->future, 1));
+  g_assert_null (strstr (future_override, "RRULE:"));
+  g_assert_null (strstr (future_override, "RDATE"));
+  g_assert_null (strstr (future_override, "EXDATE"));
+}
+
 int main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add_func ("/series-split/floating-and-override-rrule-strip", floating_split_preserves_floating_and_strips_override_rrule);
   g_test_add_func ("/series-split/keeps-recurrence", keeps_recurrence);
   g_test_add_func ("/series-split/meetings-digest", meetings_digest);
 #ifdef HAVE_SERIES_TEST_CACHE
@@ -1227,6 +1370,10 @@ int main (int argc, char **argv)
   g_test_add_data_func ("/series-split/non-nominal-extra-selection-rejected", GUINT_TO_POINTER (2), reject_budget_period_and_extra_selection);
   g_test_add_data_func ("/series-split/moved-selected-anchor", GUINT_TO_POINTER (0), moved_selected_uses_chosen_anchor);
   g_test_add_data_func ("/series-split/moved-selected-explicit-title", GUINT_TO_POINTER (1), moved_selected_uses_chosen_anchor);
+  g_test_add_func ("/series-split/fall-back-with-exdate", split_across_fall_back_with_exdate);
+  g_test_add_func ("/series-split/timezone-change-keeps-history", split_with_timezone_change_keeps_history);
+  g_test_add_func ("/series-split/all-day-exdate-and-rdate", all_day_split_keeps_exdate_and_rdate);
+  g_test_add_func ("/series-split/utc-rdate-exdate-on-zoned-series", split_with_utc_rdate_and_exdate_on_zoned_series);
   g_test_add_data_func ("/series-split/weekly-dst-shift", GUINT_TO_POINTER (0), changed_future_cadence);
   g_test_add_data_func ("/series-split/all-day-duration-exclusion", GUINT_TO_POINTER (1), changed_future_cadence);
   g_test_add_data_func ("/series-split/monthly-new-anchor", GUINT_TO_POINTER (2), changed_future_cadence);

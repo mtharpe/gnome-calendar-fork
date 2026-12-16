@@ -133,6 +133,21 @@ ownership_and_unknown_creation (Fixture *f, gconstpointer unused)
   g_assert_cmpuint (gcal_test_conference_http_get_n_requests (f->http), ==, 1);
 }
 static void
+reconcile_never_adopts_lookalike (Fixture *f, gconstpointer unused)
+{
+  GAsyncResult *pending = NULL;
+  g_autoptr (GAsyncResult) result = NULL;
+  g_autoptr (GError) error = NULL;
+  /* A meeting with the request's title and time exists, but carries no
+   * app-generated marker. Reconcile does no search at all, so it cannot be adopted. */
+  gcal_test_conference_http_enqueue (f->http, 200, "{\"meetings\":[{\"id\":987654321,\"topic\":\"Project meeting\",\"start_time\":\"2026-11-01T05:30:00Z\",\"join_url\":\"https://zoom.us/j/987654321\"}]}");
+  gcal_conference_provider_reconcile_async (f->provider, f->connection, f->request, NULL, completed, &pending);
+  result = await_result (&pending);
+  g_assert_null (gcal_conference_provider_reconcile_finish (f->provider, result, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
+  g_assert_cmpuint (gcal_test_conference_http_get_n_requests (f->http), ==, 0);
+}
+static void
 disabled_registration (Fixture *f, gconstpointer unused)
 {
   g_autoptr (GcalConferenceProvider) provider = gcal_conference_zoom_new (f->http, f->credentials);
@@ -237,6 +252,60 @@ expired_token_refreshes_same_identity (Fixture *f, gconstpointer unused)
   g_rmdir (directory);
 }
 
+static void
+validate_id_join_and_type (Fixture *f, gconstpointer unused)
+{
+  const char *bad_ids[] = { ".", "..", "../users/me", "abc123456", "12345" };
+  for (guint i = 0; i < G_N_ELEMENTS (bad_ids); i++)
+    {
+      g_autoptr (GcalConferenceResource) res = gcal_conference_resource_new ("zoom", gcal_conference_connection_get_uuid (f->connection), "verified-host", "https://zoom.us", bad_ids[i], "https://zoom.us/j/12345678901", NULL);
+      GAsyncResult *pending = NULL;
+      g_autoptr (GError) error = NULL;
+      gcal_conference_provider_inspect_async (f->provider, f->connection, res, NULL, completed, &pending);
+      g_autoptr (GAsyncResult) result = await_result (&pending);
+      g_assert_null (gcal_conference_provider_inspect_finish (f->provider, result, &error));
+      g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_INELIGIBLE);
+    }
+  g_assert_cmpuint (gcal_test_conference_http_get_n_requests (f->http), ==, 0);
+
+  const char *bad_responses[] = {
+    "{\"id\":12345678901,\"type\":2,\"host_id\":\"verified-host\",\"join_url\":\"https://zoom.us/j/99999999999\"}",
+    "{\"id\":12345678901,\"type\":2,\"host_id\":\"verified-host\",\"join_url\":\"https://zoom.us/j/12345678901#frag\"}",
+    "{\"id\":12345678901,\"type\":3,\"host_id\":\"verified-host\",\"join_url\":\"https://zoom.us/j/12345678901\"}",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (bad_responses); i++)
+    {
+      GAsyncResult *pending = NULL;
+      g_autoptr (GError) error = NULL;
+      gcal_test_conference_http_enqueue (f->http, 201, bad_responses[i]);
+      gcal_conference_provider_create_async (f->provider, f->connection, f->request, NULL, completed, &pending);
+      g_autoptr (GAsyncResult) result = await_result (&pending);
+      g_assert_null (gcal_conference_provider_create_finish (f->provider, result, &error));
+      g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
+    }
+
+  g_autoptr (GcalConferenceResource) res = gcal_conference_resource_new ("zoom", gcal_conference_connection_get_uuid (f->connection), "verified-host", "https://zoom.us", "12345678901", "https://zoom.us/j/12345678901", NULL);
+  GAsyncResult *pending = NULL;
+  g_autoptr (GError) error = NULL;
+  gcal_test_conference_http_enqueue (f->http, 200, "{\"id\":12345678901,\"type\":3,\"host_id\":\"verified-host\",\"join_url\":\"https://zoom.us/j/12345678901\"}");
+  gcal_conference_provider_inspect_async (f->provider, f->connection, res, NULL, completed, &pending);
+  g_autoptr (GAsyncResult) result = await_result (&pending);
+  g_autoptr (GcalConferenceResource) inspected = gcal_conference_provider_inspect_finish (f->provider, result, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (inspected);
+  g_assert_true ((inspected->capabilities & GCAL_CONFERENCE_CAPABILITY_SERIES_LINK) != 0);
+  g_clear_object (&result);
+
+  f->request->recurring = TRUE;
+  gcal_test_conference_http_enqueue (f->http, 204, NULL);
+  gcal_conference_provider_update_async (f->provider, f->connection, f->request, res, NULL, completed, &pending);
+  result = await_result (&pending);
+  g_autoptr (GcalConferenceResource) updated = gcal_conference_provider_update_finish (f->provider, result, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (updated);
+  g_assert_true ((updated->capabilities & GCAL_CONFERENCE_CAPABILITY_SERIES_LINK) != 0);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -248,5 +317,7 @@ main (int argc, char **argv)
   g_test_add ("/zoom/series-link", Fixture, NULL, setup, recurring_series_uses_unscheduled_link, teardown);
   g_test_add ("/zoom/single-meeting-not-series-linked", Fixture, NULL, setup, single_meeting_is_not_series_linked, teardown);
   g_test_add ("/zoom/expired-refresh", Fixture, NULL, setup, expired_token_refreshes_same_identity, teardown);
+  g_test_add ("/zoom/reconcile-lookalike", Fixture, NULL, setup, reconcile_never_adopts_lookalike, teardown);
+  g_test_add ("/zoom/validate-id-join-and-type", Fixture, NULL, setup, validate_id_join_and_type, teardown);
   return g_test_run ();
 }

@@ -22,6 +22,9 @@ GcalConferenceWebFlow *gcal_conference_web_flow_new (GcalConferenceWebSessions *
 void gcal_conference_web_flow_run_async (GcalConferenceWebFlow *, const char *uuid, const char *uri, const char *script, gboolean interactive, gboolean mutating, GtkWindow *nullable_parent, guint timeout_seconds, GCancellable *, GAsyncReadyCallback, gpointer);
 /* Opt-in for a compiled provider's first-party page API, e.g. its own scheduler.
  * Runs only in the top-frame page world at the exact URI under the same lease.
+ * An interactive flow may probe once the exact target's DOM is ready, before
+ * WEBKIT_LOAD_FINISHED, and retries an early error while that document is still
+ * loading; a result is accepted only while the exact URI is current.
  * Page code is trusted as that provider. Never accept scripts from event/user
  * text; validate returned identity/resource fields. Default callers stay in the
  * isolated world. Use run_finish for either entry point. */

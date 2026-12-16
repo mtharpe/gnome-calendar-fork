@@ -15,7 +15,7 @@ import time
 
 from release_transaction import (
     GateError, GitHubApi, _get_protected_ruleset, _require_sha, make_asset_manifest,
-    read_draft_verification, verify_tag_ref,
+    read_draft_verification, releases_for_tag, verify_tag_ref,
 )
 
 NONCE_RE = re.compile(r"[0-9a-f]{32}\Z")
@@ -62,7 +62,7 @@ def validate_owner_assertion(assertion, expected, now=None, max_ttl=datetime.tim
         raise OwnerAssertionError("Owner must explicitly assert no bypass, update, or delete")
     if not isinstance(assertion.get("run_id"), int) or isinstance(assertion.get("run_id"), bool) or assertion["run_id"] <= 0:
         raise OwnerAssertionError("Owner assertion run_id is invalid")
-    if assertion.get("run_attempt") != 1:
+    if isinstance(assertion.get("run_attempt"), bool) or assertion.get("run_attempt") != 1:
         raise OwnerAssertionError("Release reruns are not accepted")
     if not isinstance(assertion.get("ruleset_id"), int) or isinstance(assertion.get("ruleset_id"), bool) or assertion["ruleset_id"] <= 0:
         raise OwnerAssertionError("Owner assertion ruleset_id is invalid")
@@ -108,7 +108,26 @@ def verify_ssh_signature(signature, payload, public_keys, principal):
         raise OwnerAssertionError("Owner assertion signed payload is missing")
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
-    keys = [key.strip() for key in public_keys if isinstance(key, str) and key.strip().startswith(("ssh-rsa ", "ssh-ed25519 ", "ecdsa-sha2-"))]
+    if not isinstance(principal, str) or not principal or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in principal
+    ):
+        raise OwnerAssertionError("Owner assertion signing principal is invalid")
+    allowed_prefixes = (
+        "ssh-rsa ",
+        "ssh-ed25519 ",
+        "ecdsa-sha2-",
+        "sk-ssh-ed25519@openssh.com ",
+        "sk-ecdsa-sha2-nistp256@openssh.com ",
+    )
+    keys = []
+    for key in public_keys:
+        if not isinstance(key, str):
+            continue
+        if any(ch in key for ch in ("\r", "\n", "\x00")):
+            raise OwnerAssertionError("Owner SSH signing key contains invalid control characters")
+        stripped = key.strip()
+        if stripped.startswith(allowed_prefixes):
+            keys.append(stripped)
     if not keys:
         raise OwnerAssertionError("No registered SSH signing key is available for the owner")
     with tempfile.TemporaryDirectory(prefix="calendar-owner-assertion-") as tmp:
@@ -134,19 +153,25 @@ def verify_owner_commit(commit, public_keys, expected, now=None):
         raise OwnerAssertionError("Owner assertion commit response is malformed")
     owner = expected.get("owner")
     owner_email = expected.get("owner_email")
-    if commit.get("author", {}).get("login") != owner:
+    author = commit.get("author")
+    if not isinstance(author, dict) or author.get("login") != owner:
         raise OwnerAssertionError("Owner assertion commit is not authored by the repository owner")
     nested = commit["commit"]
-    if nested.get("author", {}).get("email") != owner_email or nested.get("committer", {}).get("email") != owner_email:
+    commit_author = nested.get("author")
+    commit_committer = nested.get("committer")
+    if (not isinstance(commit_author, dict) or commit_author.get("email") != owner_email
+            or not isinstance(commit_committer, dict) or commit_committer.get("email") != owner_email):
         raise OwnerAssertionError("Owner assertion commit email does not match the owner")
     commit_sha = commit.get("sha")
     if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
         raise OwnerAssertionError("Owner assertion commit SHA is malformed")
     parents = commit.get("parents")
-    if not isinstance(parents, list) or len(parents) != 1 or parents[0].get("sha") != expected.get("build_sha"):
+    if (not isinstance(parents, list) or len(parents) != 1
+            or not isinstance(parents[0], dict) or parents[0].get("sha") != expected.get("build_sha")):
         raise OwnerAssertionError("Owner assertion commit must be a single child of the build SHA")
     expected_tree = expected.get("build_tree_sha")
-    if expected_tree and nested.get("tree", {}).get("sha") != expected_tree:
+    tree = nested.get("tree")
+    if expected_tree and (not isinstance(tree, dict) or tree.get("sha") != expected_tree):
         raise OwnerAssertionError("Owner assertion commit must not change the build tree")
     verification = nested.get("verification")
     if not isinstance(verification, dict) or verification.get("verified") is not True or verification.get("reason") != "valid":
@@ -176,7 +201,7 @@ def verify_owner_commit(commit, public_keys, expected, now=None):
 def owner_assertion_ref(run_id, run_attempt, stage, nonce):
     if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
         raise OwnerAssertionError("Owner approval run ID is invalid")
-    if run_attempt != 1:
+    if isinstance(run_attempt, bool) or run_attempt != 1:
         raise OwnerAssertionError("Release reruns are not accepted")
     if stage not in {"pre-tag", "final-publish"}:
         raise OwnerAssertionError("Owner approval stage is invalid")
@@ -277,9 +302,14 @@ def _workflow_context():
 
 
 def _preflight_tag(api, tag, build_sha):
-    release = api.get_release_by_tag(tag)
-    if release is not None:
-        raise OwnerAssertionError("A release already exists for this tag")
+    # The release list, not GET releases/tags/{tag}, which never shows drafts (#85).
+    # These read-only jobs see a draft only if their token can; the create-tag phase
+    # repeats the check with the write token before any write.
+    existing = releases_for_tag(api, tag)
+    if existing:
+        raise OwnerAssertionError(
+            f"A release already exists for this tag ({len(existing)}, drafts included)"
+        )
     ref = api.get_tag_ref(tag)
     if ref is None:
         return "absent"
@@ -302,7 +332,7 @@ def _challenge_summary(claim, ref, build_sha):
         "",
         "Example using the owner’s configured SSH signing key:",
         "```sh",
-        f'COMMIT=$(git -c user.name="Michael Tharpe" -c user.email="mtharpe@users.noreply.github.com" -c gpg.format=ssh commit-tree "{build_sha}^{{tree}}" -p "{build_sha}" -S -F assertion.json)',
+        f'COMMIT=$(git -c user.name="Michael Tharpe" -c user.email="{claim["owner"]}@users.noreply.github.com" -c gpg.format=ssh commit-tree "{build_sha}^{{tree}}" -p "{build_sha}" -S -F assertion.json)',
         f'git push origin "$COMMIT:refs/heads/{ref}"',
         "```",
         "The workflow requires the owner’s GitHub-verified signature and local SSH signature verification against registered owner signing keys. The claim expires in ten minutes. If it expires or any context changes, start a new dispatch; reruns are rejected.",
@@ -442,7 +472,9 @@ def _wait():
             raise OwnerAssertionError("Final challenge asset manifest digest is invalid")
 
     build = api.get_commit(context["build_sha"])
-    build_tree = build.get("commit", {}).get("tree", {}).get("sha") if isinstance(build, dict) else None
+    build_commit = build.get("commit") if isinstance(build, dict) else None
+    build_tree_obj = build_commit.get("tree") if isinstance(build_commit, dict) else None
+    build_tree = build_tree_obj.get("sha") if isinstance(build_tree_obj, dict) else None
     if not isinstance(build_tree, str) or not re.fullmatch(r"[0-9a-f]{40}", build_tree):
         raise OwnerAssertionError("Build commit has no full tree SHA to bind the owner assertion")
     expected = {

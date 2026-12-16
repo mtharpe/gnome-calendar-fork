@@ -840,8 +840,8 @@ native_date_until_split_shows_each_meeting_once (Fixture *f, gconstpointer data)
   gboolean committed = FALSE; g_autoptr (GError) error = NULL;
   g_autoptr (GcalConferenceOperation) op = save (f, NULL, later, edited, GCAL_CONFERENCE_CHOICE_NONE,
     GCAL_RECURRENCE_MOD_THIS_AND_FUTURE, &committed, &error);
-  if (c->fail_at == 1) { g_assert_nonnull (error); g_assert_false (committed); }
-  else g_assert_no_error (error);
+  if (c->fail_at) { g_assert_nonnull (error); g_assert_false (committed); }
+  else { g_assert_no_error (error); g_assert_true (committed); }
   /* Each meeting once, before the write count: the meeting set is what a
    * wrong truncation check breaks. */
   g_autoptr (GHashTable) after = stored_meetings (f);
@@ -1542,11 +1542,112 @@ rezone_left_without_journal (Fixture *f, gconstpointer data)
   g_assert_cmpint (gcal_event_save_left_future_in_utc (result), ==, left);
 }
 
+static void
+unconfirmed_plain_save_returns_error (Fixture *f, gconstpointer data)
+{
+  g_autoptr (ECalComponent) component = e_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:unconfirmed@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "DTSTART:20261105T100000Z\r\nDTEND:20261105T110000Z\r\nSUMMARY:Unconfirmed\r\nEND:VEVENT\r\n");
+  g_autoptr (GcalEvent) event = gcal_event_new (f->calendar, component, NULL);
+  g_autoptr (GcalEvent) edited = gcal_event_new_from_event (event);
+  gboolean committed = TRUE;
+  g_autoptr (GError) error = NULL;
+
+  series_backend_put (f->backend, component);
+  f->backend->fail_at = 1;
+  gcal_event_set_summary (edited, "Changed");
+
+  g_autoptr (GcalConferenceOperation) op = save (f, NULL, event, edited, GCAL_CONFERENCE_CHOICE_NONE,
+                                                 GCAL_RECURRENCE_MOD_THIS_ONLY, &committed, &error);
+  g_assert_null (op);
+  g_assert_false (committed);
+  g_assert_nonnull (error);
+}
+
+static void
+deleted_local_series_returns_conflict (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GcalEvent) first = occurrence_of (f, f->master, "20261102T120000Z", "20261102T121500Z");
+  g_autoptr (GcalEvent) edited = gcal_event_new_from_event (first);
+  gboolean committed = TRUE;
+  g_autoptr (GError) error = NULL;
+
+  e_source_backend_set_backend_name (
+    e_source_get_extension (gcal_calendar_get_source (f->calendar), E_SOURCE_EXTENSION_CALENDAR),
+    "local");
+  g_hash_table_remove (f->backend->events, "series@example.org|");
+  gcal_event_set_summary (edited, "Renamed");
+
+  g_autoptr (GcalConferenceOperation) op = save (f, f->manager, first, edited, GCAL_CONFERENCE_CHOICE_KEEP,
+                                                 GCAL_RECURRENCE_MOD_THIS_AND_FUTURE, &committed, &error);
+  g_assert_null (op);
+  g_assert_false (committed);
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_CONFLICT);
+  g_assert_cmpuint (f->backend->writes, ==, 0);
+}
+
+static void
+whole_series_skips_selected_override_by_instant (Fixture *f, gconstpointer data)
+{
+  /* Stored override uses TZID=America/New_York (07:00 EST == 12:00Z), while the
+   * opened first occurrence carries the equivalent UTC RECURRENCE-ID. */
+  g_autoptr (ECalComponent) moved_first = e_cal_component_clone (gcal_event_get_component (f->master));
+  ICalComponent *moved_ical = e_cal_component_get_icalcomponent (moved_first);
+  ICalProperty *rrule = i_cal_component_get_first_property (moved_ical, I_CAL_RRULE_PROPERTY);
+  if (rrule)
+    {
+      i_cal_component_remove_property (moved_ical, rrule);
+      g_object_unref (rrule);
+    }
+  i_cal_component_take_property (moved_ical, i_cal_property_new_from_string ("RECURRENCE-ID;TZID=America/New_York:20261102T070000"));
+  ICalProperty *dtstart = i_cal_component_get_first_property (moved_ical, I_CAL_DTSTART_PROPERTY);
+  if (dtstart)
+    {
+      i_cal_component_remove_property (moved_ical, dtstart);
+      g_object_unref (dtstart);
+    }
+  i_cal_component_take_property (moved_ical, i_cal_property_new_from_string ("DTSTART;TZID=America/New_York:20261102T070000"));
+  ICalProperty *dtend = i_cal_component_get_first_property (moved_ical, I_CAL_DTEND_PROPERTY);
+  if (dtend)
+    {
+      i_cal_component_remove_property (moved_ical, dtend);
+      g_object_unref (dtend);
+    }
+  i_cal_component_take_property (moved_ical, i_cal_property_new_from_string ("DTEND;TZID=America/New_York:20261102T071500"));
+  /* Opened event represents the same stored override, with UTC RECURRENCE-ID. */
+  g_autoptr (ECalComponent) opened_comp = e_cal_component_clone (moved_first);
+  ICalComponent *opened_ical = e_cal_component_get_icalcomponent (opened_comp);
+  ICalProperty *opened_rid = i_cal_component_get_first_property (opened_ical, I_CAL_RECURRENCEID_PROPERTY);
+  if (opened_rid)
+    {
+      i_cal_component_remove_property (opened_ical, opened_rid);
+      g_object_unref (opened_rid);
+    }
+  i_cal_component_take_property (opened_ical, i_cal_property_new_from_string ("RECURRENCE-ID:20261102T120000Z"));
+  g_autoptr (GcalEvent) first = gcal_event_new (f->calendar, opened_comp, NULL);
+  g_autoptr (GcalEvent) edited = gcal_event_new_from_event (first);
+  gboolean committed = FALSE;
+  g_autoptr (GError) error = NULL;
+
+  g_assert_nonnull (moved_first);
+  series_backend_put (f->backend, moved_first);
+  gcal_event_set_summary (edited, "Renamed series");
+
+  g_autoptr (GcalConferenceOperation) op = save (f, f->manager, first, edited, GCAL_CONFERENCE_CHOICE_KEEP,
+                                                 GCAL_RECURRENCE_MOD_THIS_AND_FUTURE, &committed, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (op);
+  g_assert_true (committed);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add ("/event-save/first-meeting-future-is-whole-series", Fixture, NULL, setup, first_meeting_future_is_whole_series, teardown);
+  g_test_add ("/event-save/unconfirmed-plain-save-returns-error", Fixture, NULL, setup, unconfirmed_plain_save_returns_error, teardown);
+  g_test_add ("/event-save/deleted-local-series-returns-conflict", Fixture, NULL, setup, deleted_local_series_returns_conflict, teardown);
+  g_test_add ("/event-save/whole-series-skips-selected-override-by-instant", Fixture, NULL, setup, whole_series_skips_selected_override_by_instant, teardown);
   g_test_add ("/event-save/whole-series-releases-copied-alarms", Fixture, NULL, setup, whole_series_conversion_releases_copied_alarms, teardown);
   g_test_add ("/event-save/later-meeting-future-splits", Fixture, NULL, setup, later_meeting_future_splits, teardown);
   g_test_add ("/event-save/first-meeting-is-moved-exception", Fixture, NULL, setup, first_meeting_is_moved_exception, teardown);

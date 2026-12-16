@@ -22,6 +22,7 @@
 
 #include "gcal-quick-add-popover.h"
 #include "gcal-calendar-row.h"
+#include "gcal-conference-manager.h"
 #include "gcal-utils.h"
 
 struct _GcalQuickAddPopover
@@ -93,6 +94,7 @@ create_row_func (gpointer data,
   GcalCalendar *calendar = data;
   GcalQuickAddPopover *self = user_data;
   GcalContext *context;
+  GcalConferenceManager *conference_manager;
   GcalManager *manager;
   g_autoptr (GdkPaintable) paintable = NULL;
   g_autofree gchar *parent_name = NULL;
@@ -101,6 +103,7 @@ create_row_func (gpointer data,
 
   context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
   manager = gcal_context_get_manager (context);
+  conference_manager = gcal_context_get_conference_manager (context);
 
   default_calendar = gcal_manager_get_default_calendar (manager);
 
@@ -123,6 +126,16 @@ create_row_func (gpointer data,
   row = gcal_calendar_row_new (calendar);
   gcal_calendar_row_add_header_class (GCAL_CALENDAR_ROW (row));
   gcal_calendar_row_add_suffix (GCAL_CALENDAR_ROW (row), check_button);
+
+  /* Every primary calendar of a Google account is named "Calendar"; the
+   * account name distinguishes them, as the event editor already does. */
+  if (conference_manager)
+    {
+      g_autofree gchar *account_name = gcal_conference_manager_dup_account_name (conference_manager, calendar);
+      if (account_name && *account_name &&
+          g_strcmp0 (account_name, gcal_calendar_get_name (calendar)) != 0)
+        g_object_set (row, "subtitle", account_name, NULL);
+    }
 
   if (calendar == default_calendar)
     gtk_list_box_select_row (GTK_LIST_BOX (self->calendars_list_box), GTK_LIST_BOX_ROW (row));

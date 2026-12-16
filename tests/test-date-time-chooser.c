@@ -63,7 +63,7 @@ chooser_at (GcalTimeFormat format, const char *zone, gint month, gint day, gint 
 static void
 assert_value (GcalDateTimeChooser *chooser, const char *zone, gint month, gint day, gint hour, gint minute)
 {
-  g_autoptr (GDateTime) actual = gcal_date_time_chooser_get_date_time (chooser);
+  GDateTime *actual = gcal_date_time_chooser_get_date_time (chooser);
   g_assert_cmpint (g_date_time_get_year (actual), ==, 2026);
   g_assert_cmpint (g_date_time_get_month (actual), ==, month);
   g_assert_cmpint (g_date_time_get_day_of_month (actual), ==, day);
@@ -138,6 +138,58 @@ entry_activation_commits_time (void)
   assert_value (chooser, "America/New_York", 11, 16, 0, 5);
 }
 static void
+count_paint (GdkFrameClock *clock, guint *painted)
+{
+  (*painted)++;
+}
+static void
+wait_for_paints (GtkWidget *widget, guint n)
+{
+  GdkFrameClock *clock = gtk_widget_get_frame_clock (widget);
+  g_assert_nonnull (clock);
+  guint painted = 0;
+  gulong handler = g_signal_connect (clock, "after-paint", G_CALLBACK (count_paint), &painted);
+  gint64 deadline = g_get_monotonic_time () + 20 * G_TIME_SPAN_SECOND;
+  while (painted < n)
+    {
+      g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+      gdk_frame_clock_request_phase (clock, GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+      g_main_context_iteration (NULL, TRUE);
+    }
+  g_signal_handler_disconnect (clock, handler);
+}
+static void
+wait_for_mapped (GtkWidget *widget, gboolean mapped)
+{
+  gint64 deadline = g_get_monotonic_time () + 20 * G_TIME_SPAN_SECOND;
+  while (gtk_widget_get_mapped (widget) != mapped)
+    {
+      g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+      g_main_context_iteration (NULL, TRUE);
+    }
+}
+static void
+present_test_window (GtkWidget *window)
+{
+  gtk_window_set_default_size (GTK_WINDOW (window), 640, 600);
+  g_object_set (gtk_widget_get_settings (window), "gtk-enable-animations", FALSE, NULL);
+  gtk_window_present (GTK_WINDOW (window));
+  wait_for_mapped (window, TRUE);
+  wait_for_paints (window, 1);
+}
+static void
+close_visible_dialog (AdwWindow *window, AdwDialog *dialog)
+{
+  adw_dialog_force_close (dialog);
+  gint64 deadline = g_get_monotonic_time () + 20 * G_TIME_SPAN_SECOND;
+  while (adw_window_get_visible_dialog (window) != NULL)
+    {
+      g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+      g_main_context_iteration (NULL, TRUE);
+    }
+  wait_for_paints (GTK_WIDGET (window), 1);
+}
+static void
 focused_save_commits_both_entries (void)
 {
   g_autoptr (GcalDateTimeChooser) chooser = chooser_at (GCAL_TIME_FORMAT_24H, "America/Chicago", 11, 16, 9);
@@ -149,8 +201,7 @@ focused_save_commits_both_entries (void)
   gtk_box_append (GTK_BOX (box), save);
   gtk_window_set_child (GTK_WINDOW (window), box);
   g_signal_connect_swapped (save, "clicked", G_CALLBACK (gcal_date_time_chooser_commit), chooser);
-  gtk_window_present (GTK_WINDOW (window));
-  while (g_main_context_iteration (NULL, FALSE));
+  present_test_window (window);
   GtkWidget *time = part (chooser, "time_row");
   gtk_widget_grab_focus (time);
   gtk_editable_set_text (GTK_EDITABLE (part (chooser, "date_row")), "11/20/2026");
@@ -159,6 +210,7 @@ focused_save_commits_both_entries (void)
   g_signal_emit_by_name (save, "clicked");
   assert_value (chooser, "America/Chicago", 11, 20, 13, 45);
   gtk_window_destroy (GTK_WINDOW (window));
+  while (g_main_context_iteration (NULL, FALSE));
   g_object_unref (window);
 }
 static void
@@ -172,8 +224,7 @@ focus_loss_commits_time (void)
   gtk_box_append (GTK_BOX (box), GTK_WIDGET (chooser));
   gtk_box_append (GTK_BOX (box), other);
   gtk_window_set_child (GTK_WINDOW (window), box);
-  gtk_window_present (GTK_WINDOW (window));
-  while (g_main_context_iteration (NULL, FALSE));
+  present_test_window (window);
   GtkWidget *time = part (chooser, "time_row");
   gtk_widget_grab_focus (time);
   gtk_editable_set_text (GTK_EDITABLE (time), "16:25");
@@ -181,6 +232,7 @@ focus_loss_commits_time (void)
   while (g_main_context_iteration (NULL, FALSE));
   assert_value (chooser, "UTC", 11, 16, 16, 25);
   gtk_window_destroy (GTK_WINDOW (window));
+  while (g_main_context_iteration (NULL, FALSE));
   g_object_unref (window);
 }
 static void
@@ -264,7 +316,7 @@ invalid_fields_survive_model_refresh (void)
   g_assert_true (gcal_date_chooser_row_commit (date));
   gtk_editable_set_text (time, "invalid-time");
   g_assert_false (gcal_date_time_chooser_commit (chooser));
-  g_autoptr (GDateTime) current = gcal_date_time_chooser_get_date_time (chooser);
+  g_autoptr (GDateTime) current = g_date_time_ref (gcal_date_time_chooser_get_date_time (chooser));
   gcal_date_time_chooser_set_date_time (chooser, current);
   g_assert_cmpstr (gtk_editable_get_text (time), ==, "invalid-time");
   g_assert_false (gcal_date_time_chooser_commit (chooser));
@@ -290,7 +342,7 @@ calendar_date_selection_keeps_gap_request (void)
   gcal_date_chooser_row_set_date (date, requested);
   assert_value (chooser, "America/New_York", 3, 7, 2, 30);
   g_assert_cmpint (g_date_time_get_day_of_month (gcal_date_chooser_row_get_date (date)), ==, 8);
-  g_autoptr (GDateTime) previous_model = gcal_date_time_chooser_get_date_time (chooser);
+  g_autoptr (GDateTime) previous_model = g_date_time_ref (gcal_date_time_chooser_get_date_time (chooser));
   gcal_date_time_chooser_set_date_time (chooser, previous_model);
   g_assert_cmpint (g_date_time_get_day_of_month (gcal_date_chooser_row_get_date (date)), ==, 8);
   g_assert_true (g_str_has_prefix (gtk_editable_get_text (time), "02:30"));
@@ -307,8 +359,7 @@ time_zone_selection_keeps_gap_request (void)
   GtkWidget *window = adw_window_new ();
   g_object_ref_sink (window);
   adw_window_set_content (ADW_WINDOW (window), GTK_WIDGET (chooser));
-  gtk_window_present (GTK_WINDOW (window));
-  while (g_main_context_iteration (NULL, FALSE));
+  present_test_window (window);
   GtkWidget *content = part (chooser, "time_zone_button_content");
   GtkWidget *button = gtk_widget_get_ancestor (content, GTK_TYPE_BUTTON);
   g_assert_nonnull (button);
@@ -327,9 +378,35 @@ time_zone_selection_keeps_gap_request (void)
   g_assert_true (gcal_date_time_chooser_commit (chooser));
   assert_value (chooser, "America/New_York", 3, 8, 3, 30);
   g_clear_pointer (&selected_time_zone, g_time_zone_unref);
-  adw_dialog_force_close (dialog);
+  close_visible_dialog (ADW_WINDOW (window), dialog);
   gtk_window_destroy (GTK_WINDOW (window));
+  while (g_main_context_iteration (NULL, FALSE));
   g_object_unref (window);
+}
+/* These tests check the value the popover controls produce, not its dismissal.
+ * An auto-hiding popover grabs the seat when it pops up; headless weston has
+ * no seat, so the grab teardown aborts in gdk_seat_ungrab (NULL), and the grab
+ * is also unreliable under headless mutter. Pop it up without autohide, and
+ * wait for the popup surface to map and paint before mutating or tearing down
+ * so Weston 15 never sees an xdg_popup created and destroyed unconfigured. */
+static void
+popup_time_popover (GcalDateTimeChooser *chooser)
+{
+  GtkWidget *popover = part (chooser, "time_popover");
+
+  gtk_popover_set_autohide (GTK_POPOVER (popover), FALSE);
+  gtk_popover_popup (GTK_POPOVER (popover));
+  wait_for_mapped (popover, TRUE);
+  wait_for_paints (popover, 1);
+}
+static void
+popdown_time_popover (GcalDateTimeChooser *chooser)
+{
+  GtkWidget *popover = part (chooser, "time_popover");
+
+  gtk_popover_popdown (GTK_POPOVER (popover));
+  wait_for_mapped (popover, FALSE);
+  while (g_main_context_iteration (NULL, FALSE));
 }
 static void
 pending_date_popover_correction (gconstpointer data)
@@ -340,20 +417,22 @@ pending_date_popover_correction (gconstpointer data)
   GtkWidget *window = adw_window_new ();
   g_object_ref_sink (window);
   adw_window_set_content (ADW_WINDOW (window), GTK_WIDGET (chooser));
-  gtk_window_present (GTK_WINDOW (window));
-  while (g_main_context_iteration (NULL, FALSE));
+  present_test_window (window);
   g_autoptr (GDateTime) requested = g_date_time_new_utc (2026, 3, 8, 0, 0, 0);
   gcal_date_chooser_row_set_date (part (chooser, "date_row"), requested);
   g_assert_false (gcal_date_time_chooser_commit (chooser));
-  gtk_popover_popup (part (chooser, "time_popover"));
-  while (g_main_context_iteration (NULL, FALSE));
+  popup_time_popover (chooser);
   if (period)
     adw_toggle_group_set_active_name (part (chooser, "period_toggle_group"), "pm");
   else
     spin_hour (chooser, GTK_SPIN_STEP_FORWARD);
   assert_value (chooser, "America/New_York", 3, 8, period ? 14 : 3, 30);
   g_assert_true (gcal_date_time_chooser_commit (chooser));
+  /* Close the popover before the window goes: destroying a window whose
+   * popover still holds the seat grab ends in gdk_seat_ungrab (NULL). */
+  popdown_time_popover (chooser);
   gtk_window_destroy (GTK_WINDOW (window));
+  while (g_main_context_iteration (NULL, FALSE));
   g_object_unref (window);
 }
 static void
@@ -365,8 +444,7 @@ pending_timezone_popover_correction (gconstpointer data)
   GtkWidget *window = adw_window_new ();
   g_object_ref_sink (window);
   adw_window_set_content (ADW_WINDOW (window), GTK_WIDGET (chooser));
-  gtk_window_present (GTK_WINDOW (window));
-  while (g_main_context_iteration (NULL, FALSE));
+  present_test_window (window);
   GtkWidget *button = gtk_widget_get_ancestor (part (chooser, "time_zone_button_content"), GTK_TYPE_BUTTON);
   g_signal_emit_by_name (button, "clicked");
   AdwDialog *dialog = adw_window_get_visible_dialog (ADW_WINDOW (window));
@@ -374,19 +452,46 @@ pending_timezone_popover_correction (gconstpointer data)
   selected_time_zone = g_time_zone_new_identifier ("America/New_York");
   g_signal_emit_by_name (dialog, "timezone-selected");
   g_clear_pointer (&selected_time_zone, g_time_zone_unref);
-  adw_dialog_force_close (dialog);
+  /* Let the dialog close settle before mapping the popover so Weston 15 does
+   * not see a transient dialog teardown and an xdg_popup commit in one turn. */
+  close_visible_dialog (ADW_WINDOW (window), dialog);
   g_assert_false (gcal_date_time_chooser_commit (chooser));
-  gtk_popover_popup (part (chooser, "time_popover"));
-  while (g_main_context_iteration (NULL, FALSE));
+  popup_time_popover (chooser);
   if (period)
     adw_toggle_group_set_active_name (part (chooser, "period_toggle_group"), "pm");
   else
     spin_hour (chooser, GTK_SPIN_STEP_FORWARD);
   assert_value (chooser, "America/New_York", 3, 8, period ? 14 : 3, 30);
   g_assert_true (gcal_date_time_chooser_commit (chooser));
+  /* Close the popover before the window goes: destroying a window whose
+   * popover still holds the seat grab ends in gdk_seat_ungrab (NULL). */
+  popdown_time_popover (chooser);
   gtk_window_destroy (GTK_WINDOW (window));
+  while (g_main_context_iteration (NULL, FALSE));
   g_object_unref (window);
 }
+static void
+get_date_time_is_transfer_none_and_parses_12h_caseless (void)
+{
+  g_autoptr (GcalDateTimeChooser) chooser = chooser_at (GCAL_TIME_FORMAT_12H, "UTC", 11, 16, 9);
+  GDateTime *first = gcal_date_time_chooser_get_date_time (chooser);
+  GDateTime *second = gcal_date_time_chooser_get_date_time (chooser);
+  AdwEntryRow *row = part (chooser, "time_row");
+  GtkSpinButton *spin = find_hour_spin (part (chooser, "time_popover"), part (chooser, "hour_adjustment"));
+
+  g_assert_true (first == second);
+  g_assert_nonnull (spin);
+  g_assert_cmpstr (gtk_editable_get_text (GTK_EDITABLE (spin)), ==, "09");
+
+  gtk_editable_set_text (GTK_EDITABLE (row), "7:15 pm");
+  g_assert_true (gcal_date_time_chooser_commit (chooser));
+  assert_value (chooser, "UTC", 11, 16, 19, 15);
+
+  gtk_editable_set_text (GTK_EDITABLE (row), "7:15 am");
+  g_assert_true (gcal_date_time_chooser_commit (chooser));
+  assert_value (chooser, "UTC", 11, 16, 7, 15);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -412,5 +517,6 @@ main (int argc, char **argv)
   g_test_add_data_func ("/date-time-chooser/pending-date-period-toggle", GINT_TO_POINTER (TRUE), pending_date_popover_correction);
   g_test_add_data_func ("/date-time-chooser/pending-timezone-hour-spin", GINT_TO_POINTER (FALSE), pending_timezone_popover_correction);
   g_test_add_data_func ("/date-time-chooser/pending-timezone-period-toggle", GINT_TO_POINTER (TRUE), pending_timezone_popover_correction);
+  g_test_add_func ("/date-time-chooser/transfer-none-and-12h-caseless", get_date_time_is_transfer_none_and_parses_12h_caseless);
   return g_test_run ();
 }

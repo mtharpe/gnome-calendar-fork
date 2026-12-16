@@ -14,7 +14,8 @@ fi
 : "${DISPLAY:?Container sign-in requires an X11 display}"
 inspection_state="$root/.superpowers/provider-inspection"
 inspection_runtime=$(mktemp -d /tmp/calendar-zoom-recurring-XXXXXX)
-trap 'rmdir "$inspection_runtime" 2>/dev/null || true' EXIT
+trap 'rm -rf -- "$inspection_runtime"' EXIT
+trap 'exit 130' HUP INT TERM
 export XDG_RUNTIME_DIR="$inspection_runtime" XDG_CONFIG_HOME="$inspection_state/config"
 export XDG_CACHE_HOME="$inspection_state/cache" XDG_DATA_HOME="$inspection_state/data"
 export XDG_STATE_HOME="$inspection_state/state"

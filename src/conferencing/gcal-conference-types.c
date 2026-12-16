@@ -2,6 +2,28 @@
 
 #include "gcal-conference-types.h"
 #include <glib/gi18n.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+gboolean
+gcal_conference_check_private_parent (const char  *physical_dir,
+                                      GError     **error)
+{
+  GStatBuf statbuf;
+
+  if (!physical_dir ||
+      g_lstat (physical_dir, &statbuf) != 0 ||
+      !S_ISDIR (statbuf.st_mode) ||
+      statbuf.st_uid != geteuid () ||
+      (statbuf.st_mode & 022) != 0)
+    {
+      g_set_error_literal (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_STORAGE,
+                           "Conference storage must be a private directory owned by this user");
+      return FALSE;
+    }
+  return TRUE;
+}
 
 struct _GcalConferenceConnection
 {

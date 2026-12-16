@@ -35,6 +35,7 @@ template $GcalEventEditorDialog: Adw.Dialog {
         [top]
         Adw.Banner save_banner {
           use-markup: false;
+          button-clicked => $on_save_banner_details_clicked_cb(template) swapped;
         }
 
         content: Adw.PreferencesPage editor_page {

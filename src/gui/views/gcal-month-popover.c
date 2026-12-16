@@ -337,9 +337,20 @@ static gboolean
 gcal_month_popover_focus (GtkWidget        *widget,
                           GtkDirectionType  direction)
 {
-  GtkWidget *child = gtk_widget_get_focus_child (widget);
+  GcalMonthPopover *self = GCAL_MONTH_POPOVER (widget);
+  GtkWidget *child;
 
-  g_assert (child != NULL);
+  if (!gtk_widget_get_can_focus (widget) ||
+      !self->animation ||
+      adw_timed_animation_get_reverse (ADW_TIMED_ANIMATION (self->animation)))
+    return FALSE;
+
+  child = gtk_widget_get_focus_child (widget);
+  if (!child)
+    child = self->main_box;
+
+  if (!child)
+    return FALSE;
 
   if (gtk_widget_child_focus (child, direction))
     return TRUE;
@@ -470,6 +481,7 @@ gcal_month_popover_popup (GcalMonthPopover *self)
 
   gtk_filter_list_model_set_model (self->filtered_events, self->events);
 
+  gtk_widget_set_can_focus (GTK_WIDGET (self), TRUE);
   gtk_widget_set_visible (GTK_WIDGET (self), TRUE);
 
   adw_timed_animation_set_reverse (ADW_TIMED_ANIMATION (self->animation), FALSE);
@@ -487,6 +499,8 @@ gcal_month_popover_popdown (GcalMonthPopover *self)
   g_return_if_fail (GCAL_IS_MONTH_POPOVER (self));
 
   GCAL_ENTRY;
+
+  gtk_widget_set_can_focus (GTK_WIDGET (self), FALSE);
 
   adw_timed_animation_set_reverse (ADW_TIMED_ANIMATION (self->animation), TRUE);
   adw_timed_animation_set_easing (ADW_TIMED_ANIMATION (self->animation), ADW_EASE_IN_EXPO);

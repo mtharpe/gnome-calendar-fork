@@ -1665,10 +1665,13 @@ meet_chain (Fixture *f, gconstpointer data)
 
 #define NO_ROUTE "Not saved: This calendar cannot send meeting invitations."
 /* #66: a refused scope says what does reach the guests, for that scope. */
-#define THIS_ONLY_REFUSED "Not saved: Guests can’t be sent a change to this meeting alone. To change this meeting and the ones " \
-  "after it, save again and choose All Future Events. Your changes are still here."
-#define ALL_REFUSED "Not saved: Guests can be sent a change to the whole series only from its first meeting. " \
-  "Open the first meeting and save with All Future Events. Your changes are still here."
+/* The banner holds the one-line reason; the rest is behind its Details button
+ * (and stays in the conference group). */
+#define THIS_ONLY_REFUSED "Not saved: Guests can’t be sent a change to this meeting alone."
+#define ALL_REFUSED "Not saved: Guests can be sent a change to the whole series only from its first meeting."
+#define THIS_ONLY_DETAIL "To change this meeting and the ones after it, save again and choose All Future Events. " \
+  "Your changes are still here."
+#define ALL_DETAIL "Open the first meeting and save with All Future Events. Your changes are still here."
 /* The dialog's title field, as the user changes it. */
 static void
 set_title (GcalEventEditorDialog *dialog, const char *title)
@@ -1691,7 +1694,16 @@ save_refused (Fixture *f, GcalEventEditorDialog *dialog, GcalRecurrenceModType m
   if (mod == GCAL_RECURRENCE_MOD_NONE)
     g_assert_true (g_str_has_prefix (f->banner, NO_ROUTE));
   else
-    g_assert_cmpstr (f->banner, ==, mod == GCAL_RECURRENCE_MOD_THIS_ONLY ? THIS_ONLY_REFUSED : ALL_REFUSED);
+    {
+      AdwBanner *banner = ADW_BANNER (gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "save_banner"));
+      GObject *section = gtk_widget_get_template_child (GTK_WIDGET (dialog), GCAL_TYPE_EVENT_EDITOR_DIALOG, "conference_section");
+      gboolean this_only = mod == GCAL_RECURRENCE_MOD_THIS_ONLY;
+      const char *description = adw_preferences_group_get_description (ADW_PREFERENCES_GROUP (section));
+
+      g_assert_cmpstr (f->banner, ==, this_only ? THIS_ONLY_REFUSED : ALL_REFUSED);
+      g_assert_cmpstr (adw_banner_get_button_label (banner), ==, "Details");
+      g_assert_nonnull (strstr (description, this_only ? THIS_ONLY_DETAIL : ALL_DETAIL));
+    }
   g_assert_false (gcal_event_editor_dialog_is_saving (dialog));
   g_assert_false (f->closed);
 }
@@ -2935,6 +2947,9 @@ setup (Fixture *f, gconstpointer data)
   g_autoptr (GVariant) reply = g_dbus_connection_call_sync (f->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
                                                             g_variant_new ("(su)", "org.gnome.OnlineAccounts", 0), G_VARIANT_TYPE ("(u)"), 0, -1, NULL, NULL);
   g_assert_nonnull (reply);
+  guint32 name_reply = 0;
+  g_variant_get (reply, "(u)", &name_reply);
+  g_assert_true (name_reply == 1 || name_reply == 4);
   const char *xml = "<node><interface name='org.freedesktop.DBus.ObjectManager'><method name='GetManagedObjects'><arg direction='out' type='a{oa{sa{sv}}}'/></method></interface>"
                     "<interface name='org.gnome.OnlineAccounts.OAuth2Based'><method name='GetAccessToken'><arg direction='out' type='s'/><arg direction='out' type='i'/></method></interface></node>";
   g_autoptr (GDBusNodeInfo) info = g_dbus_node_info_new_for_xml (xml, NULL);

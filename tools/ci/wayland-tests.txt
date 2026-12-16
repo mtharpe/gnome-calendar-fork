@@ -1,0 +1,9 @@
+# Meson tests of the 'wayland' suite (tests/meson.build), one per line: the test name and its source.
+# The wayland-popover job builds and runs exactly these, expects exactly this many tests,
+# and derives each binary's minimum TAP case count from the source (check-tap-cases.py
+# --cases-from-source). The SDK job skips the suite and does not count it in min-tests.txt.
+attendee-summary-row tests/test-attendee-summary-row.c
+date-time-chooser tests/test-date-time-chooser.c
+week-view-scroll tests/test-week-view-scroll.c
+event-popover tests/test-event-popover.c
+conference-editor tests/test-conference-editor.c

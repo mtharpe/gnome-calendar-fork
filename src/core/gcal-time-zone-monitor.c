@@ -72,7 +72,10 @@ on_timedate1_proxy_properties_changed_cb (GcalTimeZoneMonitor *self,
     timezone_identifier = g_variant_get_string (timezone_variant, NULL);
 
   g_clear_pointer (&self->timezone, g_time_zone_unref);
-  self->timezone = g_time_zone_new_identifier (timezone_identifier);
+  if (timezone_identifier && *timezone_identifier)
+    self->timezone = g_time_zone_new_identifier (timezone_identifier);
+  if (!self->timezone)
+    self->timezone = g_time_zone_new_local ();
 
   g_debug ("System timezone is %s", g_time_zone_get_identifier (self->timezone));
 

@@ -81,11 +81,10 @@ read_file_in_thread (GTask        *task,
                      GCancellable *cancellable)
 {
   g_autoptr (GFileInfo) file_info = NULL;
+  ICalComponent *component = NULL;
   g_autoptr (GError) error = NULL;
   g_autofree gchar *contents = NULL;
-  g_autofree gchar *path = NULL;
   const gchar *encoding = NULL;
-  ICalComponent *component;
   ICalErrorEnum ical_error;
   gsize length;
   GFile *file;
@@ -113,8 +112,7 @@ read_file_in_thread (GTask        *task,
       return;
     }
 
-  path = g_file_get_path (file);
-  g_file_get_contents (path, &contents, &length, &error);
+  g_file_load_contents (file, cancellable, &contents, &length, NULL, &error);
 
   if (error)
     {
@@ -144,13 +142,23 @@ read_file_in_thread (GTask        *task,
       length = new_length;
     }
 
-  g_assert (g_utf8_validate (contents, length, NULL));
+  if (!g_utf8_validate (contents, length, NULL))
+    {
+      g_task_return_new_error (task,
+                               I_CAL_ERROR,
+                               I_CAL_MALFORMEDDATA_ERROR,
+                               "%s",
+                               i_cal_error_enum_to_string (I_CAL_MALFORMEDDATA_ERROR));
+      return;
+    }
 
+  i_cal_error_clear_errno ();
   component = i_cal_parser_parse_string (contents);
   ical_error = i_cal_errno_return ();
 
   if (ical_error != I_CAL_NO_ERROR)
     {
+      g_clear_object (&component);
       g_task_return_new_error (task,
                                I_CAL_ERROR,
                                ical_error,
@@ -170,7 +178,7 @@ read_file_in_thread (GTask        *task,
     }
 
   /* parse_string() already returned a full reference; hand it to the task. */
-  g_task_return_pointer (task, component, g_object_unref);
+  g_task_return_pointer (task, g_steal_pointer (&component), g_object_unref);
 }
 
 /**

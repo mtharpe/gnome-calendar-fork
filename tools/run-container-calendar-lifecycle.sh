@@ -11,7 +11,8 @@ case "${1:-}" in
     ;;
 esac
 # Explicit private session location; never fall back to the workstation bus.
-session_env=${CALENDAR_WORKSTATION_SESSION_ENV:-/tmp/calendar-workstation.C7YFDS/session.env}
+: "${CALENDAR_WORKSTATION_SESSION_ENV:?Set CALENDAR_WORKSTATION_SESSION_ENV to the private session.env path}"
+session_env=$CALENDAR_WORKSTATION_SESSION_ENV
 case "$session_env" in /tmp/calendar-workstation.*/session.env) ;; *) exit 2 ;; esac
 [ -f "$session_env" ] && [ ! -L "$session_env" ] || exit 1
 [ "$(stat -c %u "$session_env")" = "$(id -u)" ] && [ "$(stat -c %a "$session_env")" = 600 ] || exit 1

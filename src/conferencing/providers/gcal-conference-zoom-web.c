@@ -386,9 +386,12 @@ parse_resource (Connect *call, const char *json, GError **error)
   g_autoptr (JsonParser) parser = json_parser_new ();
   g_autoptr (GUri) uri = NULL;
   g_autofree char *expected_path = NULL;
-  if (!json_parser_load_from_data (parser, json, -1, NULL) || !JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+  if (!json_parser_load_from_data (parser, json, -1, NULL))
     goto invalid;
-  JsonObject *object = json_node_get_object (json_parser_get_root (parser));
+  JsonNode *root = json_parser_get_root (parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT (root))
+    goto invalid;
+  JsonObject *object = json_node_get_object (root);
   if (json_object_has_member (object, "error"))
     {
       set_operation_error (call, object, error);
@@ -452,9 +455,10 @@ on_operation_complete (GObject *source, GAsyncResult *result, gpointer data)
       if (json)
         {
           g_autoptr (JsonParser) parser = json_parser_new ();
-          if (json_parser_load_from_data (parser, json, -1, NULL) && JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+          JsonNode *root = json_parser_load_from_data (parser, json, -1, NULL) ? json_parser_get_root (parser) : NULL;
+          if (root && JSON_NODE_HOLDS_OBJECT (root))
             {
-              JsonObject *object = json_node_get_object (json_parser_get_root (parser));
+              JsonObject *object = json_node_get_object (root);
               if (json_object_has_member (object, "error"))
                 set_operation_error (call, object, &error);
               else
@@ -644,6 +648,55 @@ operation_parameters (GcalConferenceZoomWeb *self, Connect *call, GError **error
   node = json_builder_get_root (builder);
   return json_to_string (node, FALSE);
 }
+/* A JavaScript double-quoted string literal holding @text. Every character
+ * that could end the literal, change its meaning or start markup is written as
+ * \uXXXX, including U+2028 and U+2029, which page scripts treat as newlines. */
+static char *
+escape_script_literal (const char *text)
+{
+  GString *escaped;
+  const char *p;
+
+  g_return_val_if_fail (text != NULL, NULL);
+
+  escaped = g_string_new ("\"");
+  p = text;
+
+  while (*p)
+    {
+      gunichar c = g_utf8_get_char_validated (p, -1);
+
+      if (c == (gunichar) -1 || c == (gunichar) -2)
+        {
+          g_string_append_printf (escaped, "\\u%04x", (unsigned char) *p);
+          p++;
+          continue;
+        }
+      if (c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' ||
+          c == '&' || c == 0x2028 || c == 0x2029)
+        g_string_append_printf (escaped, "\\u%04x", (unsigned int) c);
+      else
+        g_string_append_len (escaped, p, g_utf8_next_char (p) - p);
+      p = g_utf8_next_char (p);
+    }
+  g_string_append_c (escaped, '"');
+  return g_string_free (escaped, FALSE);
+}
+char *
+gcal_conference_zoom_web_build_script (const char *protocol, gsize protocol_len,
+                                       const char *operation, gsize operation_len,
+                                       const char *parameters_json)
+{
+  g_autofree char *literal = NULL;
+
+  g_return_val_if_fail (protocol != NULL, NULL);
+  g_return_val_if_fail (operation != NULL, NULL);
+  g_return_val_if_fail (parameters_json != NULL, NULL);
+
+  literal = escape_script_literal (parameters_json);
+  return g_strdup_printf ("const protocol=(\n%.*s\n); const args=JSON.parse(%s);\n%.*s",
+                          (int) protocol_len, protocol, literal, (int) operation_len, operation);
+}
 static void
 run_operation (GTask *task)
 {
@@ -666,7 +719,7 @@ run_operation (GTask *task)
   gsize protocol_size, operation_size;
   const char *protocol_data = g_bytes_get_data (protocol, &protocol_size);
   const char *operation_data = g_bytes_get_data (operation, &operation_size);
-  g_autofree char *script = g_strdup_printf ("const protocol=(\n%.*s\n); const args=%s;\n%.*s", (int) protocol_size, protocol_data, parameters, (int) operation_size, operation_data);
+  g_autofree char *script = gcal_conference_zoom_web_build_script (protocol_data, protocol_size, operation_data, operation_size, parameters);
   gcal_conference_web_flow_run_page_async (self->flow, call->uuid, self->schedule_uri, script, FALSE, call->action != INSPECT,
                                            NULL, 30, g_task_get_cancellable (task), on_operation_complete, g_object_ref (task));
 }
@@ -678,6 +731,11 @@ start_operation (GcalConferenceProvider *provider, GcalConferenceConnection *con
   g_task_set_check_cancellable (task, FALSE);
   if (g_task_return_error_if_cancelled (task))
     return;
+  if (!((GcalConferenceZoomWeb *) provider)->hosting_verified)
+    {
+      g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNSUPPORTED, "Zoom web hosting is not enabled in this build");
+      return;
+    }
   if ((action == CREATE || action == UPDATE) && !request)
     {
       gcal_conference_task_set_refusal (task, GCAL_CONFERENCE_REFUSAL_ZOOM_EVENT_FIELDS);
@@ -749,6 +807,9 @@ disconnect_async (GcalConferenceProvider *provider, GcalConferenceConnection *co
 {
   g_autoptr (GTask) task = g_task_new (provider, cancel, callback, data);
   g_task_set_source_tag (task, gcal_conference_provider_disconnect_async);
+  g_task_set_check_cancellable (task, FALSE);
+  if (g_task_return_error_if_cancelled (task))
+    return;
   if (g_strcmp0 (gcal_conference_connection_get_provider (connection), "zoom"))
     {
       g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_IDENTITY_MISMATCH, "Invalid Zoom connection identity");

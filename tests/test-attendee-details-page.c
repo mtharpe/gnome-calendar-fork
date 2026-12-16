@@ -101,6 +101,35 @@ details_page_releases_its_models (void)
   g_ptr_array_unref (captured);
 }
 
+static void
+collect_group_titles (GtkWidget *widget, GPtrArray *titles)
+{
+  if (ADW_IS_PREFERENCES_GROUP (widget))
+    g_ptr_array_add (titles, g_strdup (adw_preferences_group_get_title (ADW_PREFERENCES_GROUP (widget))));
+
+  for (GtkWidget *child = gtk_widget_get_first_child (widget);
+       child != NULL;
+       child = gtk_widget_get_next_sibling (child))
+    collect_group_titles (child, titles);
+}
+
+/* The popover says "Maybe" and "No reply"; the participants page must use the
+ * same terms rather than "Tentative" and "Not responded". */
+static void
+details_page_uses_popover_status_terms (void)
+{
+  g_autoptr (GPtrArray) titles = g_ptr_array_new_with_free_func (g_free);
+  GtkWidget *page = g_object_ref_sink (g_object_new (GCAL_TYPE_ATTENDEE_DETAILS_PAGE, NULL));
+  g_autofree gchar *joined = NULL;
+
+  collect_group_titles (page, titles);
+  g_ptr_array_add (titles, NULL);
+  joined = g_strjoinv ("|", (gchar **) titles->pdata);
+
+  g_assert_cmpstr (joined, ==, "Accepted|Maybe|Declined|Delegated|No reply");
+  g_object_unref (page);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -113,6 +142,8 @@ main (int argc, char **argv)
   g_application_set_default (G_APPLICATION (application));
 
   g_test_add_func ("/attendee-details-page/releases-models", details_page_releases_its_models);
+
+  g_test_add_func ("/attendee-details-page/status-terms", details_page_uses_popover_status_terms);
 
   status = g_test_run ();
   g_application_set_default (NULL);

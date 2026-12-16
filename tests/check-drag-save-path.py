@@ -8,19 +8,36 @@ the same conference planning, SEQUENCE settlement and conflict checks.
 """
 
 import pathlib
+import re
 import sys
 
-FORBIDDEN = "gcal_manager_update_event ("
+C_TOKEN = re.compile(
+    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(/\*.*?\*/)|(//[^\n]*)""",
+    re.DOTALL,
+)
+FORBIDDEN = re.compile(r"\bgcal_manager_(?:update|move|create|remove)_event\w*\s*\(")
+
+
+def strip_c_comments(text: str) -> str:
+    def replace(match: re.Match) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+        return re.sub(r"[^\n]", " ", match.group(0))
+
+    return C_TOKEN.sub(replace, text)
 
 
 def main(views_root: str) -> int:
     problems = []
 
     for path in sorted(pathlib.Path(views_root).rglob("*.c")):
-        for number, line in enumerate(path.read_text(errors="ignore").splitlines(), 1):
-            stripped = line.lstrip()
-            if FORBIDDEN in line and not stripped.startswith(("*", "//")):
-                problems.append(f"{path}:{number}: {stripped}")
+        raw = path.read_text(errors="ignore")
+        cleaned = strip_c_comments(raw)
+        lines = raw.splitlines()
+        for match in FORBIDDEN.finditer(cleaned):
+            number = cleaned.count("\n", 0, match.start()) + 1
+            snippet = lines[number - 1].strip() if number <= len(lines) else match.group(0).strip()
+            problems.append(f"{path}:{number}: {snippet}")
 
     if problems:
         sys.stderr.write(

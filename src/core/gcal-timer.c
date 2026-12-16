@@ -254,7 +254,7 @@ gcal_timer_set_default_duration (GcalTimer *self,
   self->default_duration = duration;
   if (!gcal_timer_is_running (self))
     /* nothing to do (not running) */;
-  else if (self->last_event + duration < now)
+  else if (self->last_event + duration * G_GINT64_CONSTANT (1000000) < now)
     g_source_set_ready_time ((GSource*) self, 0);
   else
     schedule_next (self);

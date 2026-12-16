@@ -69,7 +69,7 @@ static GParamSpec *properties[N_PROPS] = { NULL, };
 static void
 notify_summary_changed (GcalAttendeeSummaryRow *self)
 {
-  for (guint i = 1; i < N_PROPS; ++i)
+  for (guint i = PROP_ATTENDEES + 1; i < N_PROPS; ++i)
     g_object_notify_by_pspec (G_OBJECT (self), properties[i]);
 }
 
@@ -113,7 +113,7 @@ build_summary_subtitle (GcalAttendeeSummaryRow *self)
   concat_subtitle_part (builder, self->num_tentative, g_dngettext (GETTEXT_PACKAGE, "%1$u maybe", "%1$u maybe", self->num_tentative));
   concat_subtitle_part (builder, self->num_declined, g_dngettext (GETTEXT_PACKAGE, "%1$u declined", "%1$u declined", self->num_declined));
   concat_subtitle_part (builder, self->num_delegated, g_dngettext (GETTEXT_PACKAGE, "%1$u delegated", "%1$u delegated", self->num_delegated));
-  concat_subtitle_part (builder, self->num_not_responded, g_dngettext (GETTEXT_PACKAGE, "%1$u not responded", "%1$u not responded", self->num_not_responded));
+  concat_subtitle_part (builder, self->num_not_responded, g_dngettext (GETTEXT_PACKAGE, "%1$u no reply", "%1$u no reply", self->num_not_responded));
 
   parts = g_strv_builder_end (builder);
 
@@ -134,7 +134,11 @@ set_up_filtered_attendees (GcalAttendeeSummaryRow *self,
   self->num_not_responded = 0;
 
   if (attendees == NULL)
-    return;
+    {
+      adw_action_row_set_subtitle (ADW_ACTION_ROW (self), NULL);
+      notify_summary_changed (self);
+      return;
+    }
 
   guint n = g_list_model_get_n_items (attendees);
   for (uint i = 0; i < n; ++i)

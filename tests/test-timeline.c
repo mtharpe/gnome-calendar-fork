@@ -10,6 +10,7 @@
 #include <gtk/gtk.h>
 
 #include "gcal-calendar-monitor.h"
+#include "gcal-stub-calendar.h"
 #include "gcal-timeline.h"
 
 static gboolean capture_models;
@@ -64,12 +65,33 @@ timeline_releases_its_models (void)
   g_assert_null (captured_events);
 }
 
+static void
+timeline_propagates_filter_and_disconnects_removed_calendar (void)
+{
+  g_autoptr (GcalTimeline) timeline = gcal_timeline_new ();
+  g_autoptr (GcalCalendar) calendar = gcal_stub_calendar_new (NULL, NULL);
+
+  gcal_timeline_set_filter (timeline, "(contains? \"summary\" \"sync\")");
+  g_assert_cmpstr (gcal_timeline_get_filter (timeline), ==, "(contains? \"summary\" \"sync\")");
+
+  capture_models = TRUE;
+  gcal_timeline_add_calendar (timeline, calendar);
+  capture_models = FALSE;
+
+  gcal_timeline_remove_calendar (timeline, calendar);
+
+  /* Re-adding and finalizing must release models and filter cleanly. */
+  gcal_timeline_add_calendar (timeline, calendar);
+  g_clear_object (&timeline);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
 
   g_test_add_func ("/timeline/releases-models", timeline_releases_its_models);
+  g_test_add_func ("/timeline/propagates-filter-and-disconnects", timeline_propagates_filter_and_disconnects_removed_calendar);
 
   return g_test_run ();
 }

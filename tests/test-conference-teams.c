@@ -112,6 +112,34 @@ standalone_create_reconcile_update_delete (Fixture *f, gconstpointer unused)
   g_assert_cmpstr (gcal_conference_http_request_get_uri (sent), ==, "https://graph.microsoft.com/v1.0/me/onlineMeetings/opaque%2Fmeeting%2Bid%3D");
   g_assert_cmpstr (gcal_conference_http_request_get_method (sent), ==, "DELETE");
 }
+#define LOOKALIKE(external)                                                                                                                                                               \
+  "{\"id\":\"other-meeting\"," external "\"subject\":\"Teams meeting\",\"startDateTime\":\"2026-11-01T05:30:00Z\",\"endDateTime\":\"2026-11-01T06:30:00Z\","                          \
+  "\"joinWebUrl\":\"https://teams.microsoft.com/l/meetup-join/other/0\",\"participants\":{\"organizer\":{\"identity\":{\"user\":{\"id\":\"" USER_ID "\",\"tenantId\":\"" TENANT "\"}}}}}"
+static void
+reconcile_rejects_lookalike_meeting (Fixture *f, gconstpointer unused)
+{
+  /* Same subject and time as the request, but not carrying this operation's
+   * marker: a different or absent externalId must never be adopted. */
+  const char *lookalikes[] = {
+    LOOKALIKE ("\"externalId\":\"887a2fba-60a5-4f88-91ce-c1a113f2732b\","),
+    LOOKALIKE (""),
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (lookalikes); i++)
+    {
+      GAsyncResult *pending = NULL;
+      g_autoptr (GAsyncResult) result = NULL;
+      g_autoptr (GError) error = NULL;
+      gcal_test_conference_http_enqueue (f->http, 200, lookalikes[i]);
+      gcal_conference_provider_reconcile_async (f->provider, f->connection, f->request, NULL, completed, &pending);
+      result = await_result (&pending);
+      g_assert_null (gcal_conference_provider_reconcile_finish (f->provider, result, &error));
+      g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
+    }
+  /* Reconcile is a repeated createOrGet keyed on the marker, never a search. */
+  for (guint i = 0; i < G_N_ELEMENTS (lookalikes); i++)
+    g_assert_cmpstr (gcal_conference_http_request_get_method (gcal_test_conference_http_get_request (f->http, i)), ==, "POST");
+  g_assert_cmpuint (gcal_test_conference_http_get_n_requests (f->http), ==, G_N_ELEMENTS (lookalikes));
+}
 static void
 reject_personal_sovereign_and_cross_tenant_owner (Fixture *f, gconstpointer unused)
 {
@@ -197,6 +225,7 @@ main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add ("/teams/standalone-and-idempotency", Fixture, NULL, setup, standalone_create_reconcile_update_delete, teardown);
+  g_test_add ("/teams/reconcile-lookalike", Fixture, NULL, setup, reconcile_rejects_lookalike_meeting, teardown);
   g_test_add ("/teams/identity-boundary", Fixture, NULL, setup, reject_personal_sovereign_and_cross_tenant_owner, teardown);
   g_test_add ("/teams/policy-denied", Fixture, NULL, setup, permissions_and_licenses_fail_visibly, teardown);
   g_test_add ("/teams/verified-tenant-refresh", Fixture, NULL, setup, verified_tenant_refresh_and_mismatch, teardown);

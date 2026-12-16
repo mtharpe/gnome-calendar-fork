@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "gcal-conference-web-flow.h"
+#include <glib/gstdio.h>
 #include <libsoup/soup.h>
 
 typedef struct
@@ -8,14 +9,71 @@ typedef struct
   GcalConferenceWebFlow *flow;
   GCancellable *cancel;
   char *origin;
+  char *profile_dir;
   guint mutations;
   guint sso_requests;
   guint script_started;
+  guint probe_attempts;
   guint timeout;
   gboolean interactive;
   gboolean cancel_on_mutation;
   SoupServerMessage *held_resource;
 } Fixture;
+static void
+remove_dir_recursive (const char *path)
+{
+  if (!path)
+    return;
+  GDir *dir = g_dir_open (path, 0, NULL);
+  if (dir)
+    {
+      const char *name;
+      while ((name = g_dir_read_name (dir)))
+        {
+          g_autofree char *child = g_build_filename (path, name, NULL);
+          if (g_file_test (child, G_FILE_TEST_IS_DIR) && !g_file_test (child, G_FILE_TEST_IS_SYMLINK))
+            remove_dir_recursive (child);
+          else
+            g_unlink (child);
+        }
+      g_dir_close (dir);
+    }
+  g_rmdir (path);
+}
+static GAsyncResult *
+await_result (GAsyncResult **pending, gint64 timeout_seconds)
+{
+  gint64 deadline = g_get_monotonic_time () + timeout_seconds * G_TIME_SPAN_SECOND;
+  while (!*pending && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_nonnull (*pending);
+  return g_steal_pointer (pending);
+}
+static void
+await_flag (gboolean *flag, gint64 timeout_seconds)
+{
+  gint64 deadline = g_get_monotonic_time () + timeout_seconds * G_TIME_SPAN_SECOND;
+  while (!*flag && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_true (*flag);
+}
+static void
+await_held_resource (Fixture *f, GAsyncResult **pending, gint64 timeout_seconds)
+{
+  gint64 deadline = g_get_monotonic_time () + timeout_seconds * G_TIME_SPAN_SECOND;
+  while (!f->held_resource && !*pending && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_nonnull (f->held_resource);
+}
 static void
 completed (GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -32,6 +90,12 @@ serve (SoupServer *server, SoupServerMessage *message, const char *path, GHashTa
     f->sso_requests++;
   if (g_str_equal (path, "/callback-started"))
     f->script_started++;
+  if (g_str_equal (path, "/probe-attempt"))
+    {
+      f->probe_attempts++;
+      body = "{}";
+      type = "application/json";
+    }
   if (g_str_equal (path, "/redirect"))
     {
       soup_server_message_set_redirect (message, 302, "/other");
@@ -53,6 +117,15 @@ serve (SoupServer *server, SoupServerMessage *message, const char *path, GHashTa
     body = "<!doctype html><title>Provider fixture</title>"
            "<script>window.providerData = {subject:'fixture-host'};</script>"
            "<img src='/held-resource'>";
+  if (g_str_equal (path, "/profile-without-model"))
+    body = "<!doctype html><title>Provider fixture</title><img src='/held-resource'>";
+  /* The model is readable only after DOMContentLoaded, and the held subresource
+   * keeps WEBKIT_LOAD_FINISHED from ever arriving: a single early read cannot
+   * see it, so only a re-probe while the document is still loading can. */
+  if (g_str_equal (path, "/profile-with-late-model"))
+    body = "<!doctype html><title>Provider fixture</title>"
+           "<script>window.probeCount = 0;</script>"
+           "<img src='/held-resource'>";
   if (g_str_equal (path, "/forbidden-profile"))
     status = 403;
   if (g_str_equal (path, "/mutate"))
@@ -70,9 +143,10 @@ serve (SoupServer *server, SoupServerMessage *message, const char *path, GHashTa
 static void
 setup (Fixture *f, gconstpointer data)
 {
-  g_autofree char *path = g_build_filename (g_get_user_data_dir (), "calendar-web-flow-XXXXXX", NULL);
-  g_assert_nonnull (g_mkdtemp (path));
-  g_autoptr (GFile) root = g_file_new_for_path (path);
+  f->profile_dir = g_dir_make_tmp ("calendar-web-flow-XXXXXX", NULL);
+  g_assert_nonnull (f->profile_dir);
+  g_autofree char *root_path = g_build_filename (f->profile_dir, "web", NULL);
+  g_autoptr (GFile) root = g_file_new_for_path (root_path);
   g_autoptr (GcalConferenceWebSessions) sessions = gcal_conference_web_sessions_new (root, NULL);
   f->flow = gcal_conference_web_flow_new (sessions);
   f->cancel = g_cancellable_new ();
@@ -99,8 +173,8 @@ teardown (Fixture *f, gconstpointer data)
   g_clear_object (&f->server);
   g_clear_object (&f->cancel);
   g_free (f->origin);
-  /* Profiles are contained in the test runner's private XDG data directory and
-   * deleted by its cleanup after browser subprocesses have exited. */
+  remove_dir_recursive (f->profile_dir);
+  g_clear_pointer (&f->profile_dir, g_free);
 }
 static char *
 run (Fixture *f, const char *path, const char *script, gboolean mutating, GError **error)
@@ -110,9 +184,7 @@ run (Fixture *f, const char *path, const char *script, gboolean mutating, GError
   gcal_conference_web_flow_run_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b",
                                       uri, script, f->interactive, mutating, NULL, f->timeout,
                                       f->cancel, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, MAX ((gint64) f->timeout + 15, 30));
   return gcal_conference_web_flow_run_finish (f->flow, result, error);
 }
 static const char *submit = "return await fetch('/mutate', {method: 'POST'}).then(r => r.text());";
@@ -123,9 +195,7 @@ provider_page_world (Fixture *f, gconstpointer data)
   g_autofree char *uri = g_strconcat (f->origin, "trusted", NULL);
   gcal_conference_web_flow_run_page_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b", uri,
                                            "return JSON.stringify({subject:window.providerData.subject});", FALSE, FALSE, NULL, 10, f->cancel, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 30);
   g_autoptr (GError) error = NULL;
   g_autofree char *json = gcal_conference_web_flow_run_finish (f->flow, result, &error);
   g_assert_no_error (error);
@@ -158,9 +228,7 @@ interactive_waits_for_continue (Fixture *f, gconstpointer data)
   g_assert_nonnull (button);
   g_assert_null (pending);
   g_signal_emit_by_name (button, "clicked");
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 30);
   g_autoptr (GError) error = NULL;
   g_autofree char *json = gcal_conference_web_flow_run_finish (f->flow, result, &error);
   g_assert_no_error (error);
@@ -173,23 +241,67 @@ interactive_profile_before_subresources (Fixture *f, gconstpointer data)
   g_autofree char *uri = g_strconcat (f->origin, "profile-with-held-resource", NULL);
   gcal_conference_web_flow_run_page_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b", uri,
                                            "return JSON.stringify({subject:window.providerData.subject});",
-                                           TRUE, FALSE, NULL, 1, f->cancel, completed, &pending);
+                                           TRUE, FALSE, NULL, 5, f->cancel, completed, &pending);
   GListModel *windows = gtk_window_get_toplevels ();
   g_autoptr (GtkWindow) window = g_list_model_get_item (windows, g_list_model_get_n_items (windows) - 1);
   GtkWidget *button = find_continue (GTK_WIDGET (window));
   g_assert_nonnull (button);
-  while (!f->held_resource && !pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_assert_nonnull (f->held_resource);
+  await_held_resource (f, &pending, 20);
   g_assert_true (webkit_web_view_is_loading (WEBKIT_WEB_VIEW (gtk_window_get_child (window))));
   g_signal_emit_by_name (button, "clicked");
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 20);
   g_autoptr (GError) error = NULL;
   g_autofree char *json = gcal_conference_web_flow_run_finish (f->flow, result, &error);
   g_assert_no_error (error);
   g_assert_cmpstr (json, ==, "{\"subject\":\"fixture-host\"}");
+}
+static void
+interactive_profile_when_model_arrives_late (Fixture *f, gconstpointer data)
+{
+  GAsyncResult *pending = NULL;
+  g_autofree char *uri = g_strconcat (f->origin, "profile-with-late-model", NULL);
+  const char *script = "window.probeCount = (window.probeCount || 0) + 1; await fetch('/probe-attempt');"
+                       "if (window.probeCount < 2) return JSON.stringify({error:'not_ready'});"
+                       "return JSON.stringify({subject:'fixture-host'});";
+  gcal_conference_web_flow_run_page_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b", uri,
+                                           script, TRUE, FALSE, NULL, 5, f->cancel, completed, &pending);
+  GListModel *windows = gtk_window_get_toplevels ();
+  g_autoptr (GtkWindow) window = g_list_model_get_item (windows, g_list_model_get_n_items (windows) - 1);
+  GtkWidget *button = find_continue (GTK_WIDGET (window));
+  g_assert_nonnull (button);
+  await_held_resource (f, &pending, 20);
+  g_assert_true (webkit_web_view_is_loading (WEBKIT_WEB_VIEW (gtk_window_get_child (window))));
+  g_signal_emit_by_name (button, "clicked");
+  g_autoptr (GAsyncResult) result = await_result (&pending, 20);
+  g_autoptr (GError) error = NULL;
+  g_autofree char *json = gcal_conference_web_flow_run_finish (f->flow, result, &error);
+  g_assert_no_error (error);
+  g_assert_cmpstr (json, ==, "{\"subject\":\"fixture-host\"}");
+  g_assert_cmpuint (f->probe_attempts, >=, 2);
+}
+static void
+interactive_profile_without_model_times_out (Fixture *f, gconstpointer data)
+{
+  GAsyncResult *pending = NULL;
+  g_autofree char *uri = g_strconcat (f->origin, "profile-without-model", NULL);
+  const char *script = "await fetch('/probe-attempt');"
+                       "if (!window.providerData) return JSON.stringify({error:'not_ready'});"
+                       "return JSON.stringify({subject:window.providerData.subject});";
+  gcal_conference_web_flow_run_page_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b", uri,
+                                           script, TRUE, FALSE, NULL, 2, f->cancel, completed, &pending);
+  GListModel *windows = gtk_window_get_toplevels ();
+  g_autoptr (GtkWindow) window = g_list_model_get_item (windows, g_list_model_get_n_items (windows) - 1);
+  GtkWidget *button = find_continue (GTK_WIDGET (window));
+  g_assert_nonnull (button);
+  await_held_resource (f, &pending, 20);
+  /* This document never sets window.providerData: re-probing must stay bounded
+   * by the flow's own timeout and end in the same remote failure. */
+  g_signal_emit_by_name (button, "clicked");
+  g_autoptr (GAsyncResult) result = await_result (&pending, 20);
+  g_autoptr (GError) error = NULL;
+  g_assert_null (gcal_conference_web_flow_run_finish (f->flow, result, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE);
+  g_assert_cmpuint (f->probe_attempts, >=, 2);
 }
 static void
 interactive_page_world_rejects_http_error (Fixture *f, gconstpointer data)
@@ -204,9 +316,7 @@ interactive_page_world_rejects_http_error (Fixture *f, gconstpointer data)
   GtkWidget *button = find_continue (GTK_WIDGET (window));
   g_assert_nonnull (button);
   g_signal_emit_by_name (button, "clicked");
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 30);
   g_autoptr (GError) error = NULL;
   g_assert_null (gcal_conference_web_flow_run_finish (f->flow, result, &error));
   g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED);
@@ -218,20 +328,23 @@ interactive_page_world_rejects_redirect (Fixture *f, gconstpointer data)
   g_autofree char *uri = g_strconcat (f->origin, "profile-to-sso", NULL);
   gcal_conference_web_flow_run_page_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b", uri,
                                            "return JSON.stringify({subject:window.providerData.subject});",
-                                           TRUE, FALSE, NULL, 1, f->cancel, completed, &pending);
+                                           TRUE, FALSE, NULL, 5, f->cancel, completed, &pending);
   GListModel *windows = gtk_window_get_toplevels ();
   g_autoptr (GtkWindow) window = g_list_model_get_item (windows, g_list_model_get_n_items (windows) - 1);
   GtkWidget *button = find_continue (GTK_WIDGET (window));
   g_assert_nonnull (button);
   g_signal_emit_by_name (button, "clicked");
-  while (!gtk_widget_get_sensitive (button) && !pending)
-    g_main_context_iteration (NULL, TRUE);
+  gint64 deadline = g_get_monotonic_time () + 20 * G_TIME_SPAN_SECOND;
+  while (!gtk_widget_get_sensitive (button) && !pending && g_get_monotonic_time () < deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_true (gtk_widget_get_sensitive (button));
   g_assert_null (pending);
   g_assert_cmpuint (f->sso_requests, >, 0);
   g_cancellable_cancel (f->cancel);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 20);
   g_autoptr (GError) error = NULL;
   g_assert_null (gcal_conference_web_flow_run_finish (f->flow, result, &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
@@ -250,9 +363,7 @@ interactive_view_transition (Fixture *f, gconstpointer data)
   GtkWidget *button = find_continue (GTK_WIDGET (window));
   g_assert_nonnull (button);
   g_signal_emit_by_name (button, "clicked");
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 30);
   g_autoptr (GError) error = NULL;
   g_autofree char *json = gcal_conference_web_flow_run_finish (f->flow, result, &error);
   g_assert_no_error (error);
@@ -273,9 +384,7 @@ interactive_page_script_timeout (Fixture *f, gconstpointer data)
   GtkWidget *button = find_continue (GTK_WIDGET (window));
   g_assert_nonnull (button);
   g_signal_emit_by_name (button, "clicked");
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 30);
   g_autoptr (GError) error = NULL;
   g_assert_null (gcal_conference_web_flow_run_finish (f->flow, result, &error));
   g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE);
@@ -292,14 +401,17 @@ interactive_sso_fragment (Fixture *f, gconstpointer data)
   GListModel *windows = gtk_window_get_toplevels ();
   g_autoptr (GtkWindow) window = g_list_model_get_item (windows, g_list_model_get_n_items (windows) - 1);
   WebKitWebView *view = WEBKIT_WEB_VIEW (gtk_window_get_child (window));
-  while (webkit_web_view_is_loading (view) && !pending)
-    g_main_context_iteration (NULL, TRUE);
+  gint64 load_deadline = g_get_monotonic_time () + 20 * G_TIME_SPAN_SECOND;
+  while (webkit_web_view_is_loading (view) && !pending && g_get_monotonic_time () < load_deadline)
+    {
+      if (!g_main_context_iteration (NULL, FALSE))
+        g_usleep (1000);
+    }
+  g_assert_false (webkit_web_view_is_loading (view));
   webkit_web_view_evaluate_javascript (view, "location.href = '/sso#signed-in';", -1, NULL, NULL, NULL, completed, &script_pending);
-  while (!script_pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) script_result = script_pending;
+  g_autoptr (GAsyncResult) script_result = await_result (&script_pending, 20);
   g_autoptr (JSCValue) ignored = webkit_web_view_evaluate_javascript_finish (view, script_result, NULL);
-  gint64 deadline = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
+  gint64 deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
   while (!f->sso_requests && !pending && g_get_monotonic_time () < deadline)
     {
       while (g_main_context_iteration (NULL, FALSE))
@@ -309,9 +421,7 @@ interactive_sso_fragment (Fixture *f, gconstpointer data)
     }
   guint requests = f->sso_requests;
   g_cancellable_cancel (f->cancel);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 20);
   g_autoptr (GError) error = NULL;
   g_assert_null (gcal_conference_web_flow_run_finish (f->flow, result, &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
@@ -366,7 +476,7 @@ invalid_response_unknown (Fixture *f, gconstpointer data)
 static void
 lost_response_unknown (Fixture *f, gconstpointer data)
 {
-  f->timeout = 1;
+  f->timeout = 2;
   g_autoptr (GError) error = NULL;
   g_autofree char *result = run (f, "trusted", "await fetch('/mutate', {method: 'POST'}); await new Promise(() => {});", TRUE, &error);
   g_assert_null (result);
@@ -385,20 +495,17 @@ interactive_waits_for_sso (Fixture *f, gconstpointer data)
   GAsyncResult *pending = NULL;
   g_autofree char *uri = g_strconcat (f->origin, "trusted", NULL);
   gcal_conference_web_flow_run_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b", uri,
-                                      "return '{}';", TRUE, FALSE, NULL, 1, f->cancel, completed, &pending);
+                                      "return '{}';", TRUE, FALSE, NULL, 2, f->cancel, completed, &pending);
   GListModel *windows = gtk_window_get_toplevels ();
   g_autoptr (GtkWindow) window = g_list_model_get_item (windows, g_list_model_get_n_items (windows) - 1);
   gboolean waited = FALSE;
   g_timeout_add (2500, wait_finished, &waited);
-  while (!waited)
-    g_main_context_iteration (NULL, TRUE);
+  await_flag (&waited, 10);
   g_assert_null (pending);
   GtkWidget *button = find_continue (GTK_WIDGET (window));
   g_assert_nonnull (button);
   g_signal_emit_by_name (button, "clicked");
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
-  g_autoptr (GAsyncResult) result = pending;
+  g_autoptr (GAsyncResult) result = await_result (&pending, 20);
   g_autoptr (GError) error = NULL;
   g_autofree char *json = gcal_conference_web_flow_run_finish (f->flow, result, &error);
   g_assert_no_error (error);
@@ -416,8 +523,7 @@ interactive_load_failure (Fixture *f, gconstpointer data)
   /* Exercise queued WebKit work after the error result, with a mapped view. */
   gboolean finished = FALSE;
   g_timeout_add (100, wait_finished, &finished);
-  while (!finished)
-    g_main_context_iteration (NULL, TRUE);
+  await_flag (&finished, 10);
   g_assert_cmpuint (f->mutations, ==, 0);
 }
 static void
@@ -426,13 +532,11 @@ timeout_stops_late_submission (Fixture *f, gconstpointer data)
   GAsyncResult *pending = NULL;
   g_autofree char *uri = g_strconcat (f->origin, "trusted", NULL);
   gcal_conference_web_flow_run_async (f->flow, "887a2fba-60a5-4f88-91ce-c1a113f2732b", uri,
-                                      "await new Promise(resolve => setTimeout(resolve, 2500)); return await fetch('/mutate', {method:'POST'}).then(r => r.text());",
-                                      FALSE, TRUE, NULL, 1, f->cancel, completed, &pending);
-  while (!pending)
-    g_main_context_iteration (NULL, TRUE);
+                                      "await new Promise(resolve => setTimeout(resolve, 4000)); return await fetch('/mutate', {method:'POST'}).then(r => r.text());",
+                                      FALSE, TRUE, NULL, 2, f->cancel, completed, &pending);
   /* Retain the result, as an ordinary caller may do. Teardown must not depend
    * on the result being finalized or on the promise eventually resolving. */
-  g_autoptr (GAsyncResult) retained = pending;
+  g_autoptr (GAsyncResult) retained = await_result (&pending, 20);
   g_autoptr (GError) error = NULL;
   g_assert_null (gcal_conference_web_flow_run_finish (f->flow, retained, &error));
   g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
@@ -441,19 +545,20 @@ timeout_stops_late_submission (Fixture *f, gconstpointer data)
   g_assert_no_error (error);
   g_assert_cmpstr (next, ==, "{\"fresh\":true}");
   gboolean finished = FALSE;
-  g_timeout_add (3000, wait_finished, &finished);
-  while (!finished)
-    g_main_context_iteration (NULL, TRUE);
+  g_timeout_add (4500, wait_finished, &finished);
+  await_flag (&finished, 15);
   g_assert_cmpuint (f->mutations, ==, 0);
 }
 int
 main (int argc, char **argv)
 {
   gtk_test_init (&argc, &argv, NULL);
-  if (g_file_test ("/.flatpak-info", G_FILE_TEST_EXISTS) &&
-      g_strcmp0 (g_getenv ("CALENDAR_TEST_NO_FLATPAK_PORTAL"), "1") == 0)
+  /* The suite declares it has no Flatpak portal; WebKit's sandboxed
+   * subprocesses need one, inside a Flatpak build and in the native
+   * container alike. */
+  if (g_strcmp0 (g_getenv ("CALENDAR_TEST_NO_FLATPAK_PORTAL"), "1") == 0)
     {
-      g_test_message ("SKIP: this isolated SDK build has no Flatpak portal for sandboxed WebKit subprocesses; run this target in the native container");
+      g_test_message ("SKIP: this test run has no Flatpak portal for sandboxed WebKit subprocesses");
       return 77;
     }
   g_test_add ("/web-flow/one-submit", Fixture, NULL, setup, single_submission, teardown);
@@ -466,6 +571,8 @@ main (int argc, char **argv)
   g_test_add ("/web-flow/interactive-load-failure", Fixture, NULL, setup, interactive_load_failure, teardown);
   g_test_add ("/web-flow/interactive-continue", Fixture, NULL, setup, interactive_waits_for_continue, teardown);
   g_test_add ("/web-flow/interactive-profile-before-subresources", Fixture, NULL, setup, interactive_profile_before_subresources, teardown);
+  g_test_add ("/web-flow/interactive-profile-late-model", Fixture, NULL, setup, interactive_profile_when_model_arrives_late, teardown);
+  g_test_add ("/web-flow/interactive-profile-no-model", Fixture, NULL, setup, interactive_profile_without_model_times_out, teardown);
   g_test_add ("/web-flow/interactive-page-world-http-error", Fixture, NULL, setup, interactive_page_world_rejects_http_error, teardown);
   g_test_add ("/web-flow/interactive-page-world-redirect", Fixture, NULL, setup, interactive_page_world_rejects_redirect, teardown);
   g_test_add ("/web-flow/interactive-sso-fragment", Fixture, NULL, setup, interactive_sso_fragment, teardown);

@@ -1,5 +1,8 @@
 # Conferencing development validation
 
+> Historical record. The current state is in `current-state.md`; passages marked
+> "Superseded" below no longer hold.
+
 ## Daily-driver work in progress — 2026-11-09
 
 The audit below describes the installed preview. New container source now has
@@ -188,6 +191,8 @@ All builds, services, browsers and credentials used for development stay inside
 the container. The host application has not been installed, replaced or restarted.
 
 ## Environment boundary
+
+(Superseded by `AGENTS.md`: CI is the official check; no local builds.)
 
 All development, dependencies, tests, and build commands run inside the Debian 13
 container. Do not use host Flatpak, host-spawn, or distrobox-host-exec. The user
@@ -701,7 +706,7 @@ The working branch and all development state remain available in the container.
 ## Local website-session infrastructure checkpoint — 2026-11-06
 
 **This is not completed local conferencing. No provider website adapters are
-implemented or enabled.** The user confirmed no disposable sign-ins are available.
+implemented or enabled.** (Superseded: see `current-state.md`.) The user confirmed no disposable sign-ins are available.
 No host app, browser profile or desktop bus was used or modified.
 
 - Native container WebKitGTK 6: 2.54.0. SDK WebKitGTK 6: 2.54.1, already provided
@@ -752,7 +757,7 @@ OAuth checkpoint archive is preserved. Neither installer was executed.
 Zoom sign-in is now implemented in the local provider and exposed in Settings
 without API registration or service administrator privileges. Meeting creation,
 update and deletion remain unavailable while scheduling and calendar-sync
-contracts are being verified. Account connection alone does not enable hosting.
+contracts are being verified (Superseded: verified live 2026-11-08). Account connection alone does not enable hosting.
 Settings states this explicitly and disables event assignment for this service.
 
 - Normal Zoom SSO and a read-only profile inspection succeeded in the container.

@@ -31,6 +31,10 @@ GcalConferenceConnection *gcal_conference_zoom_web_read_identity (const char *uu
 gboolean gcal_conference_zoom_web_wire_request (const GcalConferenceRequest *request, char **wire_date, char **wire_time,
                                                 char **wire_timezone, gint64 *wire_minutes, GcalConferenceRefusal *refusal,
                                                 GError **error);
+/* The page script that runs an operation: @protocol as-is, then the operation
+ * reading its arguments through JSON.parse of @parameters_json. The arguments
+ * are escaped here so hostile meeting text cannot leave the string literal. */
+char *gcal_conference_zoom_web_build_script (const char *protocol, gsize protocol_len, const char *operation, gsize operation_len, const char *parameters_json);
 /* The error a page script reply carrying "error" fails with, or NULL for any
  * other reply. Its message never includes text from the reply. */
 GError *gcal_conference_zoom_web_reply_error (const char *json, GcalConferenceRefusal *refusal);

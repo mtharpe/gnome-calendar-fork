@@ -57,6 +57,7 @@ struct _GcalManager
   GCancellable       *async_ops;
 
   gint                clients_synchronizing;
+  gint64              last_refresh_monotonic_us;
 
   GcalTimeline       *timeline;
 };
@@ -140,19 +141,20 @@ on_collection_source_refreshed (GObject      *source_object,
                                 GAsyncResult *result,
                                 gpointer      user_data)
 {
-  GcalManager *self = GCAL_MANAGER (user_data);
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
+  GcalManager *self;
 
   GCAL_ENTRY;
 
   if (!e_source_registry_refresh_backend_finish (E_SOURCE_REGISTRY (source_object), result, &error))
     {
       /* FIXME: do something when there was some error */
-      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-        g_warning ("Error refreshing collection source backend: %s", error->message);
-      g_clear_error (&error);
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        GCAL_RETURN ();
+      g_warning ("Error refreshing collection source backend: %s", error->message);
     }
 
+  self = GCAL_MANAGER (user_data);
   self->clients_synchronizing--;
   if (self->clients_synchronizing == 0)
     g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SYNCHRONIZING]);
@@ -165,8 +167,8 @@ on_client_refreshed (GObject      *source_object,
                      GAsyncResult *result,
                      gpointer      user_data)
 {
-  GcalManager *self = GCAL_MANAGER (user_data);
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
+  GcalManager *self;
 
   GCAL_ENTRY;
 
@@ -178,10 +180,13 @@ on_client_refreshed (GObject      *source_object,
     }
   else
     {
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        GCAL_RETURN ();
       /* FIXME: do something when there was some error */
-      g_warning ("Error synchronizing client");
+      g_warning ("Error synchronizing client: %s", error ? error->message : "unknown error");
     }
 
+  self = GCAL_MANAGER (user_data);
   self->clients_synchronizing--;
   if (self->clients_synchronizing == 0)
     g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SYNCHRONIZING]);
@@ -232,7 +237,6 @@ on_calendar_created_cb (GObject      *source_object,
   ESource *source;
   gboolean visible;
 
-  self = GCAL_MANAGER (user_data);
   calendar = gcal_calendar_new_finish (result, &error);
 
   if (error)
@@ -244,6 +248,8 @@ on_calendar_created_cb (GObject      *source_object,
         }
       return;
     }
+
+  self = GCAL_MANAGER (user_data);
 
   g_debug ("Source %s (%s) connected",
            gcal_calendar_get_name (calendar),
@@ -262,7 +268,7 @@ on_calendar_created_cb (GObject      *source_object,
   /* refresh client when it's added */
   if (visible && e_client_check_refresh_supported (E_CLIENT (client)))
     {
-      e_client_refresh (E_CLIENT (client), NULL, on_client_refreshed, user_data);
+      e_client_refresh (E_CLIENT (client), self->async_ops, on_client_refreshed, self);
 
       self->clients_synchronizing++;
       g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SYNCHRONIZING]);
@@ -760,9 +766,9 @@ gcal_manager_add_source (GcalManager *self,
                          const gchar *backend,
                          const gchar *color)
 {
-  ESource *source;
+  g_autoptr (ESource) source = NULL;
   ESourceCalendar *extension;
-  GError *error;
+  g_autoptr (GError) error = NULL;
 
   GCAL_ENTRY;
 
@@ -778,7 +784,6 @@ gcal_manager_add_source (GcalManager *self,
 
   e_source_set_display_name (source, name);
 
-  error = NULL;
   e_source_registry_commit_source_sync (self->source_registry,
                                         source,
                                         NULL,
@@ -786,8 +791,6 @@ gcal_manager_add_source (GcalManager *self,
   if (error)
     {
       g_warning ("Failed to store calendar configuration: %s", error->message);
-      g_object_unref (source);
-      g_clear_error (&error);
 
       GCAL_RETURN (NULL);
     }
@@ -844,6 +847,11 @@ gcal_manager_refresh (GcalManager *self)
 
   g_return_if_fail (GCAL_IS_MANAGER (self));
 
+  self->last_refresh_monotonic_us = g_get_monotonic_time ();
+
+  if (!self->source_registry || !self->clients)
+    GCAL_RETURN ();
+
   /* First, refresh collection sources to get latest calendar list */
   collections = e_source_registry_list_sources (self->source_registry, E_SOURCE_EXTENSION_COLLECTION);
   for (GList *l = collections; l != NULL; l = l->next)
@@ -857,7 +865,7 @@ gcal_manager_refresh (GcalManager *self)
 
       e_source_registry_refresh_backend (self->source_registry,
                                          e_source_get_uid (source),
-                                         NULL,
+                                         self->async_ops,
                                          on_collection_source_refreshed,
                                          self);
     }
@@ -878,7 +886,7 @@ gcal_manager_refresh (GcalManager *self)
       self->clients_synchronizing++;
 
       e_client_refresh (client,
-                        NULL,
+                        self->async_ops,
                         on_client_refreshed,
                         self);
     }
@@ -886,6 +894,36 @@ gcal_manager_refresh (GcalManager *self)
   g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SYNCHRONIZING]);
 
   GCAL_EXIT;
+}
+
+/**
+ * gcal_manager_refresh_if_stale:
+ * @self: a #GcalManager
+ * @max_age_seconds: minimum elapsed seconds since the last refresh
+ *
+ * Triggers a calendar refresh if one is not already running and at least
+ * @max_age_seconds have passed since the previous refresh.
+ */
+void
+gcal_manager_refresh_if_stale (GcalManager *self,
+                               gint64       max_age_seconds)
+{
+  gint64 now;
+
+  g_return_if_fail (GCAL_IS_MANAGER (self));
+
+  if (!self->source_registry || !self->clients)
+    return;
+
+  if (self->clients_synchronizing > 0)
+    return;
+
+  now = g_get_monotonic_time ();
+  if (self->last_refresh_monotonic_us > 0 &&
+      (now - self->last_refresh_monotonic_us) < max_age_seconds * G_USEC_PER_SEC)
+    return;
+
+  gcal_manager_refresh (self);
 }
 
 /* Completion-aware writes. The immutable snapshot is independent of the editor,
@@ -1112,7 +1150,7 @@ gcal_manager_startup (GcalManager *self)
       else
         {
           e_source_get_last_credentials_required_arguments (source,
-                                                            NULL,
+                                                            self->async_ops,
                                                             source_get_last_credentials_required_arguments_cb,
                                                             self);
         }
@@ -1128,7 +1166,8 @@ gcal_manager_startup (GcalManager *self)
 
   for (l = sources; l != NULL; l = g_list_next (l))
     {
-      ESource *source, *cred_source;
+      g_autoptr (ESource) cred_source = NULL;
+      ESource *source;
 
       source = l->data;
       cred_source = e_source_credentials_provider_ref_credentials_source (credentials_provider, source);
@@ -1142,12 +1181,10 @@ gcal_manager_startup (GcalManager *self)
             continue;
 
           e_source_get_last_credentials_required_arguments (cred_source,
-                                                            NULL,
+                                                            self->async_ops,
                                                             source_get_last_credentials_required_arguments_cb,
                                                             self);
         }
-
-      g_clear_object (&cred_source);
     }
 
   g_list_free_full (sources, g_object_unref);
@@ -1167,7 +1204,7 @@ gcal_manager_startup (GcalManager *self)
   for (l = sources; l != NULL; l = l->next)
     load_source (self, l->data);
 
-  g_list_free (sources);
+  g_list_free_full (sources, g_object_unref);
 
   GCAL_EXIT;
 }

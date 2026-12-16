@@ -97,6 +97,23 @@ gcal_stack_label_set_property (GObject      *object,
  * GtkWidget overrides
  */
 
+/* Measures the inner label for width at @height, but never below the label's
+ * minimum height: GTK reports measuring a widget at a size that cannot fit it
+ * as a warning, and a row that is being revealed is allocated a height of 0
+ * before it gets its real one. */
+static void
+gcal_stack_label_measure_label_width (GcalStackLabel *self,
+                                      int             height,
+                                      int            *natural)
+{
+  int minimum_height = 0;
+
+  gtk_widget_measure (self->label, GTK_ORIENTATION_VERTICAL, -1,
+                      &minimum_height, NULL, NULL, NULL);
+  gtk_widget_measure (self->label, GTK_ORIENTATION_HORIZONTAL,
+                      MAX (height, minimum_height), NULL, natural, NULL, NULL);
+}
+
 static void
 gcal_stack_label_measure (GtkWidget      *widget,
                           GtkOrientation  orientation,
@@ -130,9 +147,7 @@ gcal_stack_label_size_allocate (GtkWidget *widget,
   GcalStackLabel *self = GCAL_STACK_LABEL (widget);
   int label_natural_width;
 
-  gtk_widget_measure (self->label, GTK_ORIENTATION_HORIZONTAL, height,
-                      NULL, &label_natural_width,
-                      NULL, NULL);
+  gcal_stack_label_measure_label_width (self, height, &label_natural_width);
 
   g_assert_cmpint (self->width, >=, label_natural_width);
 

@@ -81,7 +81,7 @@ typedef struct
  */
 struct _GcalWeatherService
 {
-  GObjectClass        parent;
+  GObject             parent;
 
   GTimeZone          *timezone;            /* owned, nullable */
 
@@ -646,6 +646,7 @@ update_location (GcalWeatherService  *self,
                !location ? "<null>" : gweather_location_get_name (location));
 
       self->gweather_info = gweather_info_new (location);
+      gweather_info_set_application_id (self->gweather_info, APPLICATION_ID);
       gweather_info_set_contact_info (self->gweather_info, WEATHER_CONTACT_INFO);
 
       gweather_info_set_enabled_providers (self->gweather_info,
@@ -729,14 +730,16 @@ on_network_changed_cb (GNetworkMonitor    *monitor,
 }
 
 static void
-on_gclue_location_changed_cb (GClueLocation      *location,
+on_gclue_location_changed_cb (GClueSimple        *simple,
+                              GParamSpec         *pspec,
                               GcalWeatherService *self)
 {
-  update_gclue_location (self, location);
+  update_gclue_location (self, gclue_simple_get_location (self->location_service));
 }
 
 static void
 on_gclue_client_activity_changed_cb (GClueClient        *client,
+                                     GParamSpec         *pspec,
                                      GcalWeatherService *self)
 {
   /* Notify listeners about unknown locations: */
@@ -744,21 +747,27 @@ on_gclue_client_activity_changed_cb (GClueClient        *client,
 }
 
 static void
-on_gclue_simple_creation_cb (GClueSimple        *_source,
-                             GAsyncResult       *result,
-                             GcalWeatherService *self)
+on_gclue_simple_creation_cb (GClueSimple  *_source,
+                             GAsyncResult *result,
+                             gpointer      user_data)
 {
+  GWeakRef *weak_self = user_data;
+  g_autoptr (GcalWeatherService) self = NULL;
+  GClueSimple *location_service = NULL;
   g_autoptr (GError) error = NULL;
   GClueLocation *location;
   GClueClient *client;
 
   GCAL_ENTRY;
 
-  self->location_service = gclue_simple_new_finish (result, &error);
+  location_service = gclue_simple_new_finish (result, &error);
+  self = g_weak_ref_get (weak_self);
+  g_weak_ref_clear (weak_self);
+  g_free (weak_self);
 
   if (error)
     {
-      g_assert_null (self->location_service);
+      g_assert_null (location_service);
 
       if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
           !(g_dbus_error_is_remote_error (error) && strcmp (g_dbus_error_get_remote_error (error), "org.freedesktop.DBus.Error.AccessDenied") == 0))
@@ -767,19 +776,27 @@ on_gclue_simple_creation_cb (GClueSimple        *_source,
       GCAL_RETURN ();
     }
 
+  if (!self || !self->location_service_running)
+    {
+      g_clear_object (&location_service);
+      GCAL_RETURN ();
+    }
+
+  g_clear_object (&self->location_service);
+  self->location_service = g_steal_pointer (&location_service);
+
   location = gclue_simple_get_location (self->location_service);
   client = gclue_simple_get_client (self->location_service);
 
   if (location)
-    {
-      update_gclue_location (self, location);
+    update_gclue_location (self, location);
 
-      g_signal_connect_object (location,
-                               "notify::location",
-                               G_CALLBACK (on_gclue_location_changed_cb),
-                               self,
-                               0);
-    }
+  g_signal_connect_object (self->location_service,
+                           "notify::location",
+                           G_CALLBACK (on_gclue_location_changed_cb),
+                           self,
+                           0);
+
   if (client)
     {
       g_signal_connect_object (client,
@@ -882,6 +899,7 @@ gcal_weather_service_finalize (GObject *object)
   g_clear_pointer (&self->weather_infos, g_ptr_array_unref);
 
   g_clear_object (&self->gweather_info);
+  g_clear_object (&self->location);
   g_clear_object (&self->location_service);
   g_clear_object (&self->location_cancellable);
 
@@ -906,7 +924,7 @@ gcal_weather_service_get_property (GObject    *object,
       break;
 
     case PROP_LOCATION:
-      g_value_set_pointer (value, gcal_weather_service_get_location (self));
+      g_value_set_object (value, gcal_weather_service_get_location (self));
       break;
 
     default:
@@ -930,7 +948,7 @@ gcal_weather_service_set_property (GObject      *object,
       break;
 
     case PROP_LOCATION:
-      gcal_weather_service_set_location (self, g_value_get_pointer (value));
+      gcal_weather_service_set_location (self, g_value_get_object (value));
       break;
 
     default:
@@ -1057,10 +1075,8 @@ gcal_weather_service_set_location (GcalWeatherService *self,
 {
   g_return_if_fail (GCAL_IS_WEATHER_SERVICE (self));
 
-  if (self->location == value)
+  if (!g_set_object (&self->location, value))
     return;
-
-  self->location = value;
 
   gcal_weather_service_start (self);
 
@@ -1101,7 +1117,8 @@ gcal_weather_service_set_time_zone (GcalWeatherService *self,
   self->timezone = value ? g_time_zone_ref (value) : NULL;
 
   /* make sure we provide correct weather infos */
-  gweather_info_update (self->gweather_info);
+  if (self->gweather_info)
+    gweather_info_update (self->gweather_info);
 
   /* make sure midnight is timed correctly: */
   schedule_midnight (self);
@@ -1259,17 +1276,23 @@ gcal_weather_service_start (GcalWeatherService *self)
 
   if (!self->location)
     {
+      GWeakRef *weak_self;
+
       /* Start location and weather service: */
       self->location_service_running = TRUE;
 
       g_cancellable_cancel (self->location_cancellable);
-      g_cancellable_reset (self->location_cancellable);
+      g_clear_object (&self->location_cancellable);
+      self->location_cancellable = g_cancellable_new ();
+
+      weak_self = g_new (GWeakRef, 1);
+      g_weak_ref_init (weak_self, self);
 
       gclue_simple_new (APPLICATION_ID,
                         GCLUE_ACCURACY_LEVEL_CITY,
                         self->location_cancellable,
                         (GAsyncReadyCallback) on_gclue_simple_creation_cb,
-                        self);
+                        weak_self);
     }
   else
     {

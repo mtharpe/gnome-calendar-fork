@@ -107,15 +107,24 @@ compare_time (struct icaltimetype a, struct icaltimetype b)
 }
 
 static ICalTime *
-glib_time (struct icaltimetype time)
+glib_time (SplitContext *context, struct icaltimetype time)
 {
   g_autofree char *text = icaltime_as_ical_string_r (time);
   ICalTime *result = i_cal_time_new_from_string (text);
   if (time.zone && !time.is_date)
     {
-      const char *tzid = icaltimezone_get_location ((icaltimezone *) time.zone);
-      ICalTimezone *zone = icaltime_is_utc (time) ? i_cal_timezone_get_utc_timezone () :
-        tzid ? i_cal_timezone_get_builtin_timezone (tzid) : NULL;
+      const char *loc = icaltimezone_get_location ((icaltimezone *) time.zone);
+      const char *tzid = icaltimezone_get_tzid ((icaltimezone *) time.zone);
+      ICalTimezone *zone = NULL;
+      if (icaltime_is_utc (time))
+        zone = i_cal_timezone_get_utc_timezone ();
+      else
+        {
+          if (loc && *loc)
+            zone = resolve_zone_object (loc, context, NULL, NULL);
+          if (!zone && tzid && *tzid)
+            zone = resolve_zone_object (tzid, context, NULL, NULL);
+        }
       if (zone) i_cal_time_set_timezone (result, zone);
     }
   return result;
@@ -881,10 +890,18 @@ count_left (ECalComponent *sent, struct icaltimetype start, struct icaltimetype 
   icalrecur_iterator *iter = icalrecur_iterator_new (rule, start);
   if (!iter) return 0;
   gint before = 0;
+  guint steps = 0;
   for (struct icaltimetype next = icalrecur_iterator_next (iter);
        !icaltime_is_null_time (next) && before < rule.count && compare_time (next, rid) < 0;
        next = icalrecur_iterator_next (iter))
-    before++;
+    {
+      if (++steps > MAX_RECURRENCE_STEPS)
+        {
+          icalrecur_iterator_free (iter);
+          return -2;
+        }
+      before++;
+    }
   icalrecur_iterator_free (iter);
   return rule.count - before;
 }
@@ -900,7 +917,8 @@ future_keeps_rest (SplitContext *context, ECalComponent *sent, ECalComponent *fu
   g_autoptr (GPtrArray) kept = exceptions_from (context, future, NULL);
   if (!same_texts (wanted, kept)) return FALSE;
   gint left = count_left (sent, start, rid);
-  if (left < 0) return TRUE;
+  if (left == -1) return TRUE;
+  if (left < 0) return FALSE;
   icalproperty *property = icalcomponent_get_first_property (native (future), ICAL_RRULE_PROPERTY);
   return property && icalproperty_get_rrule (property).count == left;
 }
@@ -1275,8 +1293,14 @@ validate_future_rule (SplitContext *context, ECalComponent *future, gboolean cha
   if (!read_time (context, future, ICAL_DTSTART_PROPERTY, &start, error)) return FALSE;
   /* A DATE cutoff on a timed series is left to the expansion below, which
    * reads it as EDS does. */
-  if (!icaltime_is_null_time (rule.until) && rule.until.is_date == start.is_date && compare_time (rule.until, start) < 0)
-    return unsupported (error, "The chosen start is after the end of the repeat rule");
+  if (!icaltime_is_null_time (rule.until) && rule.until.is_date == start.is_date)
+    {
+      struct icaltimetype until = rule.until;
+      if (!until.is_date && !icaltime_is_utc (until))
+        until.zone = start.zone;
+      if (compare_time (until, start) < 0)
+        return unsupported (error, "The chosen start is after the end of the repeat rule");
+    }
   icalrecur_iterator *iter = icalrecur_iterator_new (eds_rule (rule, start), start);
   if (!iter) return unsupported (error, "The recurrence rule cannot be expanded");
   struct icaltimetype first = icalrecur_iterator_next (iter);
@@ -1340,7 +1364,7 @@ gcal_conference_series_split_new (const GSList *authoritative, ECalComponent *be
   context.clock_shift = desired_start.hour * 3600 + desired_start.minute * 60 + desired_start.second - nominal.hour * 3600 - nominal.minute * 60 - nominal.second;
   icalproperty *desired_property = icalcomponent_get_first_property (native (desired), ICAL_DTSTART_PROPERTY);
   icalparameter *tzid = icalproperty_get_first_parameter (desired_property, ICAL_TZID_PARAMETER);
-  context.desired_tzid = tzid ? icalparameter_get_tzid (tzid) : icaltimezone_get_location ((icaltimezone *) desired_start.zone);
+  context.desired_tzid = tzid ? icalparameter_get_tzid (tzid) : NULL;
   const icalproperty_kind recurrence_dates[] = { ICAL_RDATE_PROPERTY, ICAL_EXDATE_PROPERTY };
   for (guint i = 0; i < G_N_ELEMENTS (recurrence_dates); i++)
     {
@@ -1372,7 +1396,7 @@ gcal_conference_series_split_new (const GSList *authoritative, ECalComponent *be
   plan->future_rid_map = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
   g_ptr_array_add (plan->source_before, clone_event (master));
   g_autoptr (ECalComponent) past = clone_event (master);
-  ICalTime *at = glib_time (nominal), *original_start = glib_time (master_start);
+  ICalTime *at = glib_time (&context, nominal), *original_start = glib_time (&context, master_start);
   ICalComponent *future_ical = e_cal_util_split_at_instance_ex (e_cal_component_get_icalcomponent (master), at, original_start, resolve_zone_object, &context);
   g_object_unref (original_start);
   g_autoptr (ECalComponent) future = future_ical ? e_cal_component_new_from_icalcomponent (future_ical) : clone_event (master);
@@ -1428,6 +1452,9 @@ gcal_conference_series_split_new (const GSList *authoritative, ECalComponent *be
             if (!valid_wall_time (new_rid))
               { g_object_unref (copy); g_hash_table_unref (identities); g_object_unref (at); unsupported (error, "The future times fall in an invalid daylight-saving interval"); return NULL; }
             if (!new_rid.is_date) new_rid = icaltime_convert_to_zone (new_rid, icaltimezone_get_utc_timezone ());
+            remove_properties (native (copy), ICAL_RRULE_PROPERTY);
+            remove_properties (native (copy), ICAL_RDATE_PROPERTY);
+            remove_properties (native (copy), ICAL_EXDATE_PROPERTY);
             write_time (copy, ICAL_RECURRENCEID_PROPERTY, new_rid, NULL);
             icalcomponent_set_uid (native (copy), future_uid);
             g_hash_table_insert (plan->future_rid_map, g_strdup (key), canonical_time (new_rid));
@@ -1476,9 +1503,18 @@ gcal_conference_series_split_new (const GSList *authoritative, ECalComponent *be
            * just before the chosen meeting, as EDS does for a timed UNTIL. */
           icalproperty *rule_property = icalcomponent_get_first_property (native (past), ICAL_RRULE_PROPERTY);
           struct icalrecurrencetype rule = rule_property ? icalproperty_get_rrule (rule_property) : (struct icalrecurrencetype) { 0 };
+          icalproperty *master_start_prop = icalcomponent_get_first_property (native (master), ICAL_DTSTART_PROPERTY);
+          gboolean master_floating = !master_start.is_date && !icaltime_is_utc (master_start) &&
+                                     !icalproperty_get_first_parameter (master_start_prop, ICAL_TZID_PARAMETER);
           if (rule_property && !icaltime_is_null_time (rule.until) && rule.until.is_date && !boundary.is_date)
             {
-              rule.until = icaltime_convert_to_zone (boundary, icaltimezone_get_utc_timezone ());
+              if (master_floating)
+                {
+                  rule.until = nominal;
+                  icaltime_set_timezone (&rule.until, NULL);
+                }
+              else
+                rule.until = icaltime_convert_to_zone (boundary, icaltimezone_get_utc_timezone ());
               icaltime_adjust (&rule.until, 0, 0, 0, -1);
               icalproperty_set_rrule (rule_property, rule);
             }

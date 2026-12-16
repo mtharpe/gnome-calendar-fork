@@ -241,8 +241,10 @@ on_soup_message_authenticate_cb (SoupMessage *message,
 {
   DiscovererData *data = user_data;
 
-  if (data->username && data->password)
-    soup_auth_authenticate (auth, data->username, data->password);
+  if (retrying || !data->username || !data->password)
+    return FALSE;
+
+  soup_auth_authenticate (auth, data->username, data->password);
 
   return TRUE;
 }
@@ -306,7 +308,7 @@ discover_file_in_thread (DiscovererData  *data,
   is_calendar_header = header_string_read_len == header_string_len &&
                        g_regex_match_simple ("^" ICAL_HEADER_STRING "\\r?\\n", header_string, G_REGEX_DEFAULT, G_REGEX_MATCH_DEFAULT);
 
-  g_input_stream_close (input_stream, cancellable, error);
+  g_input_stream_close (input_stream, cancellable, NULL);
 
   content_type = soup_message_headers_get_content_type (soup_message_get_response_headers (message), NULL);
   is_calendar_content_type = content_type && g_strstr_len (content_type, -1, "text/calendar") != NULL;
@@ -443,7 +445,7 @@ discover_sources_in_thread_cb (GTask        *task,
 
       if (sources)
         {
-          g_task_return_pointer (task, g_steal_pointer (&sources), NULL);
+          g_task_return_pointer (task, g_steal_pointer (&sources), (GDestroyNotify) g_ptr_array_unref);
           return;
         }
       else if (local_error)

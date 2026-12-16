@@ -41,6 +41,7 @@ struct _GcalEditCalendarPage
   GtkWidget          *remove_button_row;
 
   GcalCalendar       *calendar;
+  GCancellable       *cancellable;
 };
 
 static void          gcal_calendar_management_page_iface_init    (GcalCalendarManagementPageInterface *iface);
@@ -77,9 +78,12 @@ is_goa_calendar (GcalEditCalendarPage *self,
   manager = gcal_context_get_manager (context);
 
   source = gcal_calendar_get_source (calendar);
+  if (!e_source_get_parent (source))
+    return FALSE;
+
   parent = gcal_manager_get_source (manager, e_source_get_parent (source));
 
-  return e_source_has_extension (parent, E_SOURCE_EXTENSION_GOA);
+  return parent != NULL && e_source_has_extension (parent, E_SOURCE_EXTENSION_GOA);
 }
 
 static gboolean
@@ -129,7 +133,7 @@ set_up_calendar (GcalEditCalendarPage *self,
   gboolean is_file;
   gboolean is_goa;
 
-  self->calendar = g_object_ref (calendar);
+  g_set_object (&self->calendar, calendar);
 
   is_goa = is_goa_calendar (self, calendar);
   source = gcal_calendar_get_source (calendar);
@@ -148,51 +152,68 @@ set_up_calendar (GcalEditCalendarPage *self,
   /* If it's a file, set the file path */
   if (is_file)
     {
-      g_autofree gchar *basename = NULL;
-      g_autofree gchar *text = NULL;
-      g_autofree gchar *uri = NULL;
       ESourceLocal *local;
       GFile *file;
 
       local = e_source_get_extension (source, E_SOURCE_EXTENSION_LOCAL_BACKEND);
       file = e_source_local_get_custom_file (local);
-      basename = g_file_get_basename (file);
-      uri = g_file_get_uri (file);
+      if (file)
+        {
+          g_autofree gchar *basename = NULL;
+          g_autofree gchar *text = NULL;
+          g_autofree gchar *uri = NULL;
 
-      text = g_strdup_printf ("<a title=\"%1$s\" href=\"%2$s\">%1$s</a>", basename, uri);
-      adw_action_row_set_subtitle (self->calendar_url_row, text);
+          basename = g_file_get_basename (file);
+          uri = g_file_get_uri (file);
 
-      gtk_accessible_update_property (GTK_ACCESSIBLE (self->calendar_url_row),
-                                      GTK_ACCESSIBLE_PROPERTY_LABEL, basename,
-                                      -1);
+          text = g_markup_printf_escaped ("<a title=\"%s\" href=\"%s\">%s</a>", basename, uri, basename);
+          adw_action_row_set_subtitle (self->calendar_url_row, text);
+
+          gtk_accessible_update_property (GTK_ACCESSIBLE (self->calendar_url_row),
+                                          GTK_ACCESSIBLE_PROPERTY_LABEL, basename,
+                                          -1);
+        }
+      else
+        {
+          is_file = FALSE;
+        }
     }
 
   /* If it's remote, build the uri */
   if (is_remote)
     {
       g_autoptr (GUri) guri = NULL;
-      g_autofree gchar *text = NULL;
-      g_autofree gchar *uri = NULL;
       ESourceWebdav *webdav;
 
       webdav = e_source_get_extension (source, E_SOURCE_EXTENSION_WEBDAV_BACKEND);
       guri = e_source_webdav_dup_uri (webdav);
-      uri = g_uri_to_string_partial (guri, G_URI_HIDE_PASSWORD);
-      text = g_strdup_printf ("<a title=\"%1$s\" href=\"%1$s\">%1$s</a>", uri);
+      if (guri)
+        {
+          g_autofree gchar *text = NULL;
+          g_autofree gchar *uri = NULL;
 
-      adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->calendar_url_row), _("Calendar URL"));
-      adw_action_row_set_subtitle (self->calendar_url_row, text);
+          uri = g_uri_to_string_partial (guri, G_URI_HIDE_PASSWORD);
+          text = g_markup_printf_escaped ("<a title=\"%s\" href=\"%s\">%s</a>", uri, uri, uri);
 
-      gtk_accessible_update_property (GTK_ACCESSIBLE (self->calendar_url_row),
-                                      GTK_ACCESSIBLE_PROPERTY_LABEL, uri,
-                                      -1);
+          adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->calendar_url_row), _("Calendar URL"));
+          adw_action_row_set_subtitle (self->calendar_url_row, text);
+
+          gtk_accessible_update_property (GTK_ACCESSIBLE (self->calendar_url_row),
+                                          GTK_ACCESSIBLE_PROPERTY_LABEL, uri,
+                                          -1);
+        }
+      else
+        {
+          is_remote = FALSE;
+        }
     }
 
   if (is_goa)
     {
-      const gchar *parent_name = e_source_get_display_name (gcal_calendar_get_parent_source (calendar));
+      ESource *parent_source = gcal_calendar_get_parent_source (calendar);
+      const gchar *parent_name = parent_source ? e_source_get_display_name (parent_source) : NULL;
 
-      adw_action_row_set_subtitle (self->account_row, parent_name);
+      adw_action_row_set_subtitle (self->account_row, parent_name ? parent_name : "");
     }
 
   if (!is_goa && !is_remote && !is_file)
@@ -283,6 +304,23 @@ typedef struct
   ECalClient *client;
 } TimeZoneData;
 
+typedef struct
+{
+  GWeakRef      page;
+  GcalCalendar *calendar;
+} ExportRequest;
+
+static void
+export_request_free (ExportRequest *request)
+{
+  if (!request)
+    return;
+
+  g_weak_ref_clear (&request->page);
+  g_clear_object (&request->calendar);
+  g_free (request);
+}
+
 static void
 insert_tz_comps (ICalParameter *param,
                  gpointer       data)
@@ -290,12 +328,12 @@ insert_tz_comps (ICalParameter *param,
   g_autoptr (GError) error = NULL;
   TimeZoneData *tdata = data;
   ICalTimezone *zone = NULL;
-  ICalComponent *tzcomp;
+  ICalComponent *zone_comp = NULL;
+  ICalComponent *tzcomp = NULL;
   const gchar *tzid;
 
   tzid = i_cal_parameter_get_tzid (param);
-
-  if (g_hash_table_lookup (tdata->zones, tzid))
+  if (!tzid || g_hash_table_lookup (tdata->zones, tzid))
     return;
 
   if (!e_cal_client_get_timezone_sync (tdata->client, tzid, &zone, NULL, &error))
@@ -307,8 +345,19 @@ insert_tz_comps (ICalParameter *param,
       return;
     }
 
-  tzcomp = i_cal_component_clone (i_cal_timezone_get_component (zone));
-  g_hash_table_insert (tdata->zones, (gpointer) tzid, (gpointer) tzcomp);
+  if (!zone)
+    return;
+
+  zone_comp = i_cal_timezone_get_component (zone);
+  if (!zone_comp)
+    return;
+
+  tzcomp = i_cal_component_clone (zone_comp);
+  g_object_unref (zone_comp);
+  if (!tzcomp)
+    return;
+
+  g_hash_table_insert (tdata->zones, g_strdup (tzid), tzcomp);
 }
 
 static void
@@ -324,11 +373,12 @@ on_file_dialog_save_cb (GObject      *object,
                         GAsyncResult *res,
                         gpointer      user_data)
 {
-  GcalEditCalendarPage *self = user_data;
+  ExportRequest *request = user_data;
+  g_autoptr (GcalEditCalendarPage) self = g_weak_ref_get (&request->page);
   g_autofree gchar *ics_str = NULL;
   g_autoptr (GError) error = NULL;
-  g_autoptr (GSList) events = NULL;
   g_autoptr (GFile) file = NULL;
+  GSList *events = NULL;
   ICalComponent *toplevel_component = NULL;
   ECalClient *client = NULL;
   TimeZoneData tz_data;
@@ -336,29 +386,48 @@ on_file_dialog_save_cb (GObject      *object,
   file = gtk_file_dialog_save_finish (GTK_FILE_DIALOG (object), res, &error);
   if (error)
     {
-      if (!g_error_matches (error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED))
+      if (!g_error_matches (error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED) &&
+          !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         g_warning ("Error saving file: %s", error->message);
+      export_request_free (request);
       return;
     }
 
-  client = gcal_calendar_get_client (self->calendar);
+  if (!file || !self || !request->calendar)
+    {
+      export_request_free (request);
+      return;
+    }
+
+  client = gcal_calendar_get_client (request->calendar);
+  if (!client)
+    {
+      export_request_free (request);
+      return;
+    }
+
   e_cal_client_get_object_list_sync (client, "#t", &events, NULL, NULL);
 
   /* Avoid exporting empty calendars */
   if (!events)
-    return;
+    {
+      export_request_free (request);
+      return;
+    }
 
   toplevel_component = e_cal_util_new_top_level ();
-  tz_data.zones = g_hash_table_new (g_str_hash, g_str_equal);
+  tz_data.zones = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_object_unref);
   tz_data.client = client;
 
   for (GSList *l = events; l != NULL; l = l->next)
-   {
+    {
       ICalComponent *component = i_cal_component_clone (l->data);
 
       i_cal_component_foreach_tzid (component, insert_tz_comps, &tz_data);
       i_cal_component_take_component (toplevel_component, g_steal_pointer (&component));
     }
+
+  g_slist_free_full (events, g_object_unref);
 
   g_hash_table_foreach (tz_data.zones, (GHFunc) append_tz_to_comp, toplevel_component);
   g_clear_pointer (&tz_data.zones, g_hash_table_destroy);
@@ -368,15 +437,21 @@ on_file_dialog_save_cb (GObject      *object,
 
   g_clear_pointer (&toplevel_component, i_cal_component_free);
 
-  g_file_replace_contents (file,
-                           ics_str,
-                           strlen (ics_str),
-                           NULL,
-                           FALSE,
-                           G_FILE_CREATE_REPLACE_DESTINATION,
-                           NULL,
-                           NULL,
-                           NULL);
+  if (ics_str)
+    {
+      if (!g_file_replace_contents (file,
+                                    ics_str,
+                                    strlen (ics_str),
+                                    NULL,
+                                    FALSE,
+                                    G_FILE_CREATE_REPLACE_DESTINATION,
+                                    NULL,
+                                    NULL,
+                                    &error))
+        g_warning ("Error writing exported calendar: %s", error->message);
+    }
+
+  export_request_free (request);
 }
 
 static void
@@ -385,23 +460,35 @@ on_export_button_row_activated_cb (GtkButton            *button,
 {
   g_autofree gchar *filename = NULL;
   g_autoptr (GtkFileDialog) file_dialog = NULL;
+  ExportRequest *request;
+  GtkRoot *root;
   GtkWindow *window = NULL;
 
   GCAL_ENTRY;
 
-  window = GTK_WINDOW (gtk_widget_get_root (GTK_WIDGET (self)));
+  if (!self->calendar)
+    GCAL_RETURN ();
+
+  root = gtk_widget_get_root (GTK_WIDGET (self));
+  window = GTK_IS_WINDOW (root) ? GTK_WINDOW (root) : NULL;
   file_dialog = gtk_file_dialog_new ();
   filename = g_strconcat (gcal_calendar_get_name (self->calendar), ".ics", NULL);
 
   gtk_file_dialog_set_title (file_dialog, _("Export Calendar"));
   gtk_file_dialog_set_initial_name (file_dialog, filename);
 
+  if (!self->cancellable)
+    self->cancellable = g_cancellable_new ();
+
+  request = g_new0 (ExportRequest, 1);
+  g_weak_ref_init (&request->page, self);
+  request->calendar = g_object_ref (self->calendar);
+
   gtk_file_dialog_save (file_dialog,
                         window,
-                        NULL,
+                        self->cancellable,
                         on_file_dialog_save_cb,
-                        self);
-
+                        request);
 
   GCAL_EXIT;
 }
@@ -436,9 +523,10 @@ on_settings_button_clicked_cb (GtkWidget            *button,
   context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
   manager = gcal_context_get_manager (context);
   source = gcal_calendar_get_source (self->calendar);
-  parent = gcal_manager_get_source (manager, e_source_get_parent (source));
+  parent = e_source_get_parent (source) ? gcal_manager_get_source (manager, e_source_get_parent (source)) : NULL;
 
-  g_assert (e_source_has_extension (parent, E_SOURCE_EXTENSION_GOA));
+  if (!parent || !e_source_has_extension (parent, E_SOURCE_EXTENSION_GOA))
+    GCAL_RETURN ();
   goa = e_source_get_extension (parent, E_SOURCE_EXTENSION_GOA);
 
   app = g_application_get_default ();
@@ -476,13 +564,19 @@ gcal_edit_calendar_page_deactivate (GcalCalendarManagementPage *page)
 
   self = GCAL_EDIT_CALENDAR_PAGE (page);
 
-  gcal_calendar_set_name (self->calendar, gtk_editable_get_text (GTK_EDITABLE (self->name_entry)));
+  g_cancellable_cancel (self->cancellable);
+  g_clear_object (&self->cancellable);
 
-  context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
-  manager = gcal_context_get_manager (context);
-  gcal_manager_save_source (manager, gcal_calendar_get_source (self->calendar));
+  if (self->calendar)
+    {
+      gcal_calendar_set_name (self->calendar, gtk_editable_get_text (GTK_EDITABLE (self->name_entry)));
 
-  g_clear_object (&self->calendar);
+      context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
+      manager = gcal_context_get_manager (context);
+      gcal_manager_save_source (manager, gcal_calendar_get_source (self->calendar));
+
+      g_clear_object (&self->calendar);
+    }
 
   GCAL_EXIT;
 }
@@ -503,6 +597,9 @@ static void
 gcal_edit_calendar_page_dispose (GObject *object)
 {
   GcalEditCalendarPage *self = GCAL_EDIT_CALENDAR_PAGE (object);
+
+  g_cancellable_cancel (self->cancellable);
+  g_clear_object (&self->cancellable);
 
   if (self->calendar)
     gcal_calendar_set_name (self->calendar, gtk_editable_get_text (GTK_EDITABLE (self->name_entry)));

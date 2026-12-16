@@ -167,6 +167,23 @@ calendar_mapping (void)
   g_assert_null (id);
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
   g_clear_error (&error);
+  const char *bad_paths[] = {
+    "/caldav/v2/events",
+    "/caldav/v2/./events",
+    "/caldav/v2/../events",
+    "/caldav/v2/a%3Fb/events",
+    "/caldav/v2/a%23b/events",
+    "/caldav/v2/a%20b/events",
+    "/caldav/v2/a%0Ab/events",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (bad_paths); i++)
+    {
+      e_source_webdav_set_resource_path (webdav, bad_paths[i]);
+      id = gcal_conference_calendar_payload_dup_calendar_id ("meet", source, &error);
+      g_assert_null (id);
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+      g_clear_error (&error);
+    }
   id = gcal_conference_calendar_payload_dup_calendar_id ("teams", source, &error);
   g_assert_null (id);
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
@@ -304,10 +321,47 @@ google_default_reminders (void)
   json_object_unref (o);
 }
 
+static void
+cross_timezone_order_and_size_limit (void)
+{
+  /* 10:00 America/New_York (15:00Z) to 14:30 UTC: raw wall-clock looks later,
+   * but the resolved instant is earlier and must be rejected. */
+  g_autoptr (ECalComponent) backwards = e_cal_component_new_from_string (
+      "BEGIN:VEVENT\r\nUID:tz-order\r\n"
+      "DTSTART;TZID=America/New_York:20261108T100000\r\n"
+      "DTEND:20261108T143000Z\r\nEND:VEVENT\r\n");
+  g_autoptr (GError) error = NULL;
+  g_assert_null (gcal_conference_calendar_payload_new ("meet", backwards, "12345678-1234-4234-8234-123456789abc", TRUE, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+  g_assert_cmpint (gcal_conference_calendar_payload_get_refusal (error), ==, GCAL_CONFERENCE_REFUSAL_CALENDAR_TIMES);
+  g_clear_error (&error);
+
+  /* 16:00 UTC to 12:00 America/New_York (17:00Z): valid forward duration despite
+   * smaller wall-clock hour in New York. */
+  g_autoptr (ECalComponent) forwards = e_cal_component_new_from_string (
+      "BEGIN:VEVENT\r\nUID:tz-order-ok\r\n"
+      "DTSTART:20261108T160000Z\r\n"
+      "DTEND;TZID=America/New_York:20261108T120000\r\nEND:VEVENT\r\n");
+  g_autoptr (GBytes) ok = gcal_conference_calendar_payload_new ("meet", forwards, "12345678-1234-4234-8234-123456789abc", TRUE, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (ok);
+
+  /* Payloads exceeding 1 MiB are rejected cleanly. */
+  g_autoptr (GString) big = g_string_new ("BEGIN:VEVENT\r\nUID:huge\r\nDTSTART:20261108T100000Z\r\nDTEND:20261108T110000Z\r\nDESCRIPTION:");
+  for (guint i = 0; i < 1024 * 1024 + 64; i++)
+    g_string_append_c (big, 'A');
+  g_string_append (big, "\r\nEND:VEVENT\r\n");
+  g_autoptr (ECalComponent) oversized = e_cal_component_new_from_string (big->str);
+  g_assert_nonnull (oversized);
+  g_assert_null (gcal_conference_calendar_payload_new ("meet", oversized, "12345678-1234-4234-8234-123456789abc", TRUE, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add_func ("/calendar-payload/cross-timezone-and-size-limit", cross_timezone_order_and_size_limit);
   g_test_add_func ("/calendar-payload/google-recurrence", google_recurrence);
   g_test_add_func ("/calendar-payload/recurrence-rejects-loss", google_recurrence_rejects_loss);
   g_test_add_func ("/calendar-payload/graph-rsvp", graph_rsvp);

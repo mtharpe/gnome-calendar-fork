@@ -22,6 +22,7 @@ static const struct
   { "Only calendar events can be saved with conferencing", GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS },
   { "Event property parameters cannot be preserved", GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS },
   { "This event contains properties the calendar API cannot preserve", GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS },
+  { "This event is too large for the calendar API", GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS },
   { "Multiple values cannot be preserved by the calendar API", GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS },
   { "Unsupported event privacy", GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS },
   { "Unsupported availability", GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS },
@@ -135,7 +136,7 @@ validate (icalcomponent *ical, gboolean google, gboolean creating, GError **erro
 }
 
 static gboolean
-add_time (JsonObject *root, icalcomponent *ical, icalproperty_kind kind, const char *member, gboolean google, GError **error)
+add_time (JsonObject *root, icalcomponent *ical, icalproperty_kind kind, const char *member, gboolean google, struct icaltimetype *out_time, GError **error)
 {
   icalproperty *p = icalcomponent_get_first_property (ical, kind);
   if (!p)
@@ -146,10 +147,14 @@ add_time (JsonObject *root, icalcomponent *ical, icalproperty_kind kind, const c
   icalparameter *tz = icalproperty_get_first_parameter (p, ICAL_TZID_PARAMETER);
   const char *zone = tz ? icalparameter_get_tzid (tz) : NULL;
   gboolean utc = icaltime_is_utc (t);
-  if (!t.is_date && !utc && (!zone || !icaltimezone_get_builtin_timezone (zone)))
+  icaltimezone *builtin = (!utc && zone) ? icaltimezone_get_builtin_timezone (zone) : NULL;
+  if (!t.is_date && !utc && !builtin)
     return unsupported (error, "Floating or custom event timezones cannot be preserved");
   if (t.is_date)
     return unsupported (error, "All-day events are not supported for conferencing");
+  t.zone = utc ? icaltimezone_get_utc_timezone () : builtin;
+  if (out_time)
+    *out_time = t;
   g_autofree char *stamp = g_strdup_printf ("%04d-%02d-%02dT%02d:%02d:%02d%s",
                                             t.year, t.month, t.day, t.hour, t.minute, t.second, google && utc ? "Z" : "");
   JsonObject *out = json_object_new ();
@@ -425,13 +430,14 @@ gcal_conference_calendar_payload_new (const char *provider_id, ECalComponent *sn
   if (!validate (ical, google, creating, error))
     return NULL;
   g_autoptr (JsonObject) root = json_object_new ();
-  if (!add_time (root, ical, ICAL_DTSTART_PROPERTY, "start", google, error) ||
-      !add_time (root, ical, ICAL_DTEND_PROPERTY, "end", google, error) ||
+  struct icaltimetype start, end;
+  if (!add_time (root, ical, ICAL_DTSTART_PROPERTY, "start", google, &start, error) ||
+      !add_time (root, ical, ICAL_DTEND_PROPERTY, "end", google, &end, error) ||
       !add_attendees (root, ical, google, creating, error) || !add_alarms (root, ical, google, creating, error))
     return NULL;
   if (google && !add_recurrence (root, ical, creating, error))
     return NULL;
-  if (icaltime_compare (icalcomponent_get_dtend (ical), icalcomponent_get_dtstart (ical)) <= 0)
+  if (icaltime_compare (end, start) <= 0)
     {
       unsupported (error, "Event end must follow its start");
       return NULL;
@@ -505,7 +511,24 @@ gcal_conference_calendar_payload_new (const char *provider_id, ECalComponent *sn
   g_autoptr (JsonNode) node = json_node_new (JSON_NODE_OBJECT);
   json_node_set_object (node, root);
   g_autofree char *json = json_to_string (node, FALSE);
-  return g_bytes_new (json, strlen (json));
+  gsize length = strlen (json);
+  if (length > 1024 * 1024)
+    {
+      unsupported (error, "This event is too large for the calendar API");
+      return NULL;
+    }
+  return g_bytes_new_take (g_steal_pointer (&json), length);
+}
+
+static gboolean
+valid_calendar_id (const char *id)
+{
+  if (!id || !*id || g_str_equal (id, ".") || g_str_equal (id, ".."))
+    return FALSE;
+  for (const unsigned char *p = (const unsigned char *) id; *p; p++)
+    if (*p <= 0x20 || *p == 0x7f || *p == '/' || *p == '?' || *p == '#')
+      return FALSE;
+  return TRUE;
 }
 
 char *
@@ -522,20 +545,24 @@ gcal_conference_calendar_payload_dup_calendar_id (const char *provider_id, ESour
           const char *path = e_source_webdav_get_resource_path (webdav);
           if (path && g_str_has_prefix (path, "/caldav/v2/") && g_str_has_suffix (path, "/events"))
             {
-              g_autofree char *encoded = g_strndup (path + 11, strlen (path) - 11 - 7);
+              gsize path_len = strlen (path);
+              if (path_len <= 18)
+                goto fail;
+              g_autofree char *encoded = g_strndup (path + 11, path_len - 11 - 7);
               if (!*encoded || strchr (encoded, '/'))
                 goto fail;
               char *id = g_uri_unescape_string (encoded, "/");
-              if (id && *id)
+              if (valid_calendar_id (id))
                 return id;
               g_free (id);
+              goto fail;
             }
         }
       if (e_source_has_extension (source, E_SOURCE_EXTENSION_RESOURCE))
         {
           ESourceResource *resource = e_source_get_extension (source, E_SOURCE_EXTENSION_RESOURCE);
           const char *id = e_source_resource_get_identity (resource);
-          if (id && *id && !strchr (id, '/') && !strchr (id, '\n'))
+          if (valid_calendar_id (id))
             return g_strdup (id);
         }
     }
@@ -554,7 +581,7 @@ gcal_conference_calendar_payload_dup_calendar_id (const char *provider_id, ESour
       if (group && *group)
         goto fail;
       char *id = g_key_file_get_string (keyfile, "Microsoft365 Folder", "Id", NULL);
-      if (id && *id)
+      if (valid_calendar_id (id))
         return id;
       g_free (id);
     }

@@ -2,18 +2,17 @@
 # Everything else must pass: a failure not listed here fails the job.
 # search-button was listed as timing-flaky until #44 made its test deterministic.
 #
-# Update this file when a known failure is fixed or a new one is accepted,
-# in the same change as the reason. Counts and causes: project memory note
-# "container-sdk-builds".
+# Empty on purpose. Never add a test here to hide a new failure: fix it. A
+# failure that is accepted for a while needs a comment with the reason and the
+# ticket that removes it. Update this file in the same change as the reason.
 #
-# Broadway/GDK frame-timing aborts in the headless SDK sandbox, and a
-# libadwaita fatal warning. event-popover runs and must pass in the
-# wayland-popover job instead (wayland-known-failures.txt does not list it).
-# date-time-chooser aborts intermittently on the same GDK frame-timing warning
-# (passed in Tests run 47457395561, aborted in dev in 47460602147).
-attendee-summary-row
-event-popover
-date-time-chooser
-week-view-scroll
-# Refuses to run inside the Flatpak sandbox:
-calendar-package
+# The GTK tests that abort under the SDK job's Broadway backend (Broadway/GDK
+# frame-timing aborts, a libadwaita fatal warning) are no longer listed: they are
+# in the meson "wayland" suite, which the SDK job skips (--no-suite wayland in
+# tools/run-sdk-tests.sh) and the wayland-tests job runs natively under headless
+# weston and mutter, judged by wayland-known-failures.txt (also empty):
+# attendee-summary-row, date-time-chooser, event-popover, week-view-scroll,
+# conference-editor.
+#
+# A test that can never pass in the SDK job and is not a bug belongs in
+# permanent-exclusions.txt, with its reason (calendar-package).

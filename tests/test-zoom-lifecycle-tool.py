@@ -1,19 +1,37 @@
 #!/usr/bin/env python3
 """Exercise the compiled developer tool's no-network safety gates."""
+import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def resolve_build_dir(cli_build_dir=None):
+    if cli_build_dir:
+        return Path(cli_build_dir)
+    if os.environ.get("CALENDAR_BUILD_DIR"):
+        return Path(os.environ["CALENDAR_BUILD_DIR"])
+    if os.environ.get("G_TEST_BUILDDIR"):
+        test_build = Path(os.environ["G_TEST_BUILDDIR"])
+        if (test_build / "tools").is_dir():
+            return test_build
+        return test_build.parent
+    return ROOT / "build"
+
+
+BUILD_DIR = resolve_build_dir()
+
+
 class LifecycleToolTests(unittest.TestCase):
     def run_tool(self, *args):
         return subprocess.run(
-            [str(ROOT / "build/tools/verify-zoom-lifecycle"), *map(str, args)],
+            [str(BUILD_DIR / "tools/verify-zoom-lifecycle"), *map(str, args)],
             text=True, capture_output=True, timeout=5,
             env={**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""})
 
@@ -119,4 +137,9 @@ class LifecycleToolTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--build-dir", default=None)
+    known, remaining = parser.parse_known_args()
+    if known.build_dir:
+        BUILD_DIR = resolve_build_dir(known.build_dir)
+    unittest.main(argv=[sys.argv[0], *remaining])

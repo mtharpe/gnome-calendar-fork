@@ -15,12 +15,15 @@
 #include "gcal-timeline-subscriber.h"
 
 static guint added, removed;
+static GString *ops_order;
 
 void __real_gcal_timeline_add_subscriber (GcalTimeline *, GcalTimelineSubscriber *);
 void
 __wrap_gcal_timeline_add_subscriber (GcalTimeline *timeline, GcalTimelineSubscriber *subscriber)
 {
   added++;
+  if (ops_order)
+    g_string_append_c (ops_order, 'A');
   __real_gcal_timeline_add_subscriber (timeline, subscriber);
 }
 
@@ -29,6 +32,8 @@ void
 __wrap_gcal_timeline_remove_subscriber (GcalTimeline *timeline, GcalTimelineSubscriber *subscriber)
 {
   removed++;
+  if (ops_order)
+    g_string_append_c (ops_order, 'R');
   __real_gcal_timeline_remove_subscriber (timeline, subscriber);
 }
 
@@ -72,12 +77,17 @@ search_replaces_its_subscriber (void)
 {
   g_autoptr (GcalSearchEngine) engine = gcal_search_engine_new ();
 
+  ops_order = g_string_new (NULL);
   gcal_search_engine_search (engine, "one", NULL, NULL, NULL);
   gcal_search_engine_search (engine, "two", NULL, NULL, NULL);
 
   g_assert_cmpuint (added, ==, 2);
-  /* The first model must be detached before the second one is added. */
   g_assert_cmpuint (removed, ==, 1);
+  /* The second subscriber is added before the first is removed so the timeline
+   * range never collapses to empty in between. */
+  g_assert_cmpstr (ops_order->str, ==, "AAR");
+  g_string_free (ops_order, TRUE);
+  ops_order = NULL;
 }
 
 int

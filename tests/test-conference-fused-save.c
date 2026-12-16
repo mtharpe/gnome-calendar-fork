@@ -233,7 +233,21 @@ static void fused_save (gconstpointer data)
       guint reason = 0, refusal = 0;
       g_assert_cmpuint (journaled_state (path, operation->uuid, &reason, &refusal), ==, GCAL_CONFERENCE_OPERATION_NEEDS_ATTENTION);
       g_assert_cmpuint (reason, ==, GCAL_CONFERENCE_ERROR_UNSUPPORTED);
+      g_assert_cmpuint (refusal, ==, GCAL_CONFERENCE_REFUSAL_CALENDAR_DETAILS);
+      g_assert_true (operation->has_resume_state);
+      g_assert_cmpint (operation->resume_state, ==, GCAL_CONFERENCE_OPERATION_PREPARED);
       g_assert_cmpuint (g_list_model_get_n_items (gcal_conference_manager_get_pending_operations (manager)), ==, 1);
+      /* A second retry succeeds once the refusal clears. */
+      retried = NULL;
+      gcal_conference_manager_retry_async (manager, operation->uuid, NULL, done, &retried);
+      while (!retried && !gcal_test_calendar_transport.lookup_task) g_main_context_iteration (NULL, TRUE);
+      if (gcal_test_calendar_transport.lookup_task) gcal_test_calendar_complete_lookup (ics);
+      while (!retried) g_main_context_iteration (NULL, TRUE);
+      g_assert_true (gcal_conference_manager_retry_finish (manager, retried, &error));
+      g_object_unref (retried);
+      g_assert_no_error (error);
+      g_assert_cmpuint (saves, ==, 2);
+      g_assert_cmpuint (g_list_model_get_n_items (gcal_conference_manager_get_pending_operations (manager)), ==, 0);
       gcal_test_calendar_transport_clear ();
       g_clear_object (&manager); g_clear_object (&store);
       g_unlink (path); g_rmdir (directory);
@@ -266,7 +280,23 @@ static void fused_save (gconstpointer data)
   g_assert_cmpuint (gcal_test_calendar_transport.creates, ==, 0);
   g_assert_cmpuint (gcal_test_calendar_transport.updates, ==, 0);
   if (lose_reply)
-    g_assert_cmpint (operation->state, ==, GCAL_CONFERENCE_OPERATION_SAVE_UNKNOWN);
+    {
+      g_assert_cmpint (operation->state, ==, GCAL_CONFERENCE_OPERATION_SAVE_UNKNOWN);
+      /* Recovery routes non-removal calendar-service operations back through
+       * begin_fused_save() rather than EDS lookup. */
+      lose_reply = FALSE;
+      GAsyncResult *recovered = NULL;
+      gcal_conference_manager_recover_async (manager, NULL, done, &recovered);
+      while (!recovered) g_main_context_iteration (NULL, TRUE);
+      g_assert_true (gcal_conference_manager_recover_finish (manager, recovered, &error));
+      g_object_unref (recovered);
+      g_assert_no_error (error);
+      g_assert_cmpuint (saves, ==, 2);
+      g_assert_cmpuint (gcal_test_calendar_transport.lookups, ==, 0);
+      g_assert_cmpint (operation->state, ==, GCAL_CONFERENCE_OPERATION_DONE);
+      g_autoptr (GcalConferenceResource) owned = gcal_conference_store_lookup_owned (store, "source", "server-event@google.com", "", NULL, NULL);
+      g_assert_nonnull (owned);
+    }
   else
     {
       g_assert_cmpint (operation->state, ==, GCAL_CONFERENCE_OPERATION_DONE);

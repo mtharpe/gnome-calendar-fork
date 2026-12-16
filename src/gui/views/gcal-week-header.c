@@ -918,8 +918,8 @@ add_event (GcalWeekHeader *self,
 {
   g_autoptr (GDateTime) event_start = NULL;
   g_autoptr (GDateTime) event_end = NULL;
+  g_autoptr (GDateTime) inclusive_end = NULL;
   g_autoptr (GDateTime) week_start = NULL;
-  g_autoptr (GDateTime) week_end = NULL;
   gboolean all_day;
   gint start, end;
 
@@ -927,37 +927,27 @@ add_event (GcalWeekHeader *self,
 
   all_day = gcal_event_get_all_day (event);
   week_start = gcal_date_time_get_start_of_week (self->active_date);
-  week_end = gcal_date_time_get_end_of_week (self->active_date);
 
   /* Retrieve the real start and end dates */
   if (all_day)
     {
-      GDateTime *utc_week_start, *utc_week_end, *aux;
+      GDateTime *utc_week_start, *aux;
 
       utc_week_start = g_date_time_new_utc (g_date_time_get_year (week_start),
                                             g_date_time_get_month (week_start),
                                             g_date_time_get_day_of_month (week_start),
                                             0, 0, 0);
-      utc_week_end = g_date_time_new_utc (g_date_time_get_year (week_end),
-                                          g_date_time_get_month (week_end),
-                                          g_date_time_get_day_of_month (week_end),
-                                          0, 0, 0);
 
       event_start = g_date_time_ref (gcal_event_get_date_start (event));
       event_end = g_date_time_ref (gcal_event_get_date_end (event));
 
       /*
-       * Switch the week start and end by the UTC variants, in
+       * Switch the week start by the UTC variant, in
        * order to correctly compare all-day events.
        */
       aux = week_start;
       week_start = utc_week_start;
       gcal_clear_date_time (&aux);
-
-      aux = week_end;
-      week_end = utc_week_end;
-      gcal_clear_date_time (&aux);
-
     }
   else
     {
@@ -965,17 +955,27 @@ add_event (GcalWeekHeader *self,
       event_end = g_date_time_to_local (gcal_event_get_date_end (event));
     }
 
-  /* Start position */
-  if (g_date_time_compare (event_start, week_start) >= 0)
-    start = floor (g_date_time_difference (event_start, week_start) / G_TIME_SPAN_DAY);
-  else
-    start = 0;
+  /* Start position (calendar-day diff so DST transitions don't shift columns) */
+  start = MAX (0, gcal_date_time_compare_date (event_start, week_start));
 
-  /* End position */
-  if (g_date_time_compare (event_end, week_end) < 0)
-    end = floor (g_date_time_difference (event_end, week_start) / G_TIME_SPAN_DAY) - all_day;
+  /* End position: exclusive midnight ends belong to the previous calendar day */
+  if (all_day)
+    {
+      inclusive_end = g_date_time_add_days (event_end, -1);
+    }
+  else if (g_date_time_compare (event_end, event_start) > 0 &&
+           g_date_time_get_hour (event_end) == 0 &&
+           g_date_time_get_minute (event_end) == 0 &&
+           g_date_time_get_seconds (event_end) == 0.0)
+    {
+      inclusive_end = g_date_time_add_seconds (event_end, -1);
+    }
   else
-    end = GCAL_N_WEEKDAYS - 1;
+    {
+      inclusive_end = g_date_time_ref (event_end);
+    }
+
+  end = MIN (GCAL_N_WEEKDAYS - 1, gcal_date_time_compare_date (inclusive_end, week_start));
 
   /* Sanity checks */
   if (start > end || start > GCAL_N_WEEKDAYS - 1 || end < 0)
@@ -1628,6 +1628,13 @@ gcal_week_header_dispose (GObject *object)
 
   g_assert (GCAL_IS_WEEK_HEADER (self));
 
+  if (self->events_model)
+    {
+      g_signal_handlers_disconnect_by_func (self->events_model, events_changed_cb, self);
+      gtk_filter_list_model_set_model (self->events_model, NULL);
+    }
+  g_clear_object (&self->events_model);
+
   if (self->grid)
     {
       GtkWidget *child;
@@ -1661,7 +1668,6 @@ gcal_week_header_finalize (GObject *object)
   g_clear_object (&self->event_widget_pool);
 
   gcal_event_array_clear (&self->event_array);
-  g_clear_object (&self->events_model);
 
   gcal_clear_date_time (&self->active_date);
 
@@ -1861,7 +1867,8 @@ gcal_week_header_set_model (GcalWeekHeader *self,
 {
   g_assert (GCAL_IS_WEEK_HEADER (self));
 
-  gtk_filter_list_model_set_model (self->events_model, model);
+  if (self->events_model)
+    gtk_filter_list_model_set_model (self->events_model, model);
 }
 
 GList*

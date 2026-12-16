@@ -18,6 +18,14 @@ class CalendarPackageTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="calendar package ")
         self.addCleanup(self.temp.cleanup)
+        before_manifests = set((ROOT / "build-aux").glob(".org.gnome.Calendar.*.json"))
+
+        def cleanup_manifests():
+            for path in (ROOT / "build-aux").glob(".org.gnome.Calendar.*.json"):
+                if path not in before_manifests:
+                    path.unlink(missing_ok=True)
+
+        self.addCleanup(cleanup_manifests)
         self.folder = Path(self.temp.name)
         self.flatpak = self.folder / "input app.flatpak"
         # Packaging tests exercise file integrity and commands, not Flatpak validity.
@@ -48,18 +56,36 @@ class CalendarPackageTest(unittest.TestCase):
         for name, digest in manifest["sha256"].items():
             self.assertEqual(hashlib.sha256((self.bundle / name).read_bytes()).hexdigest(), digest)
 
+    def test_readme_heading_matches_app_id(self):
+        public_readme = (self.bundle / "README.txt").read_text()
+        self.assertTrue(public_readme.startswith("GNOME Calendar with integrated reminder snooze\n"))
+        self.assertNotIn("development preview", public_readme.lower())
+
+        devel_out = self.folder / "release-devel"
+        result = subprocess.run(
+            ["python3", str(ROOT / "tools/package-calendar.py"),
+             "--flatpak", str(self.flatpak), "--output-dir", str(devel_out),
+             "--app-id", "io.github.mtharpe.gnome_calendar.Devel"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        devel_readme = (devel_out / "gnome-calendar-custom/README.txt").read_text()
+        self.assertTrue(devel_readme.startswith("GNOME Calendar development preview with integrated reminder snooze\n"))
+
     def install(self, *, shell_version="50.3", fail_enable=False, tamper=False, repack=False, optimize=False,
-                python_path=None, enabled_extensions="['keep-me@example.org']", uid=1000):
+                python_path=None, enabled_extensions="['keep-me@example.org']", uid=1000, installed=False):
         fakebin = self.folder / "fakebin"
         fakebin.mkdir()
         log = self.folder / "commands.jsonl"
-        for name in ["flatpak", "gnome-shell", "gnome-extensions", "gsettings", "id"]:
+        for name in ["flatpak", "gnome-shell", "gnome-extensions", "gsettings", "id",
+                     "update-desktop-database", "gtk-update-icon-cache"]:
             script = fakebin / name
             script.write_text(
                 "#!/usr/bin/python3\n"
                 "import json, os, pathlib, sys\n"
                 "name=pathlib.Path(sys.argv[0]).name\n"
                 "with open(os.environ['COMMAND_LOG'], 'a') as f: f.write(json.dumps([name, *sys.argv[1:]])+'\\n')\n"
+                "if name=='flatpak' and len(sys.argv)>1 and sys.argv[1]=='info' and os.environ.get('FLATPAK_INSTALLED')!='1': sys.exit(1)\n"
                 "if name=='gnome-shell': print('GNOME Shell '+os.environ['SHELL_VERSION'])\n"
                 "if name=='gnome-extensions' and sys.argv[1]=='enable' and os.environ.get('FAIL_ENABLE')=='1': sys.exit(1)\n"
                 "if name=='gsettings' and sys.argv[1]=='get': print(os.environ['ENABLED_EXTENSIONS'])\n"
@@ -81,7 +107,7 @@ class CalendarPackageTest(unittest.TestCase):
         env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", COMMAND_LOG=str(log),
                    SHELL_VERSION=shell_version, FAIL_ENABLE="1" if fail_enable else "0",
                    ENABLED_EXTENSIONS=enabled_extensions, XDG_DATA_HOME=str(self.data_home),
-                   FAKE_UID=str(uid))
+                   FAKE_UID=str(uid), FLATPAK_INSTALLED="1" if installed else "0")
         if optimize:
             # Inherited from the user's shell, it strips Python assert statements.
             env["PYTHONOPTIMIZE"] = "1"
@@ -94,11 +120,33 @@ class CalendarPackageTest(unittest.TestCase):
     def test_one_installer_installs_and_enables_both_components(self):
         result, commands = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(["flatpak", "install", "--user", "--reinstall", "--assumeyes", str(self.bundle / "gnome-calendar.flatpak")], commands)
+        self.assertIn(["flatpak", "remote-add", "--user", "--if-not-exists", "flathub",
+                       "https://flathub.org/repo/flathub.flatpakrepo"], commands)
+        self.assertFalse(any(command[:2] == ["flatpak", "kill"] for command in commands))
+        self.assertIn(["flatpak", "install", "--user", "--noninteractive", "--reinstall", "--assumeyes",
+                       "--bundle", str(self.bundle / "gnome-calendar.flatpak")], commands)
         self.assertIn(["flatpak", "make-current", "--user", "io.github.mtharpe.gnome_calendar", "master"], commands)
         self.assertIn(["gnome-extensions", "install", "--force", str(self.bundle / "calendar-reminders.shell-extension.zip")], commands)
         self.assertIn(["gnome-extensions", "enable", "calendar-reminder-snooze@mtharpe.github.io"], commands)
         self.assertIn("Sign out", result.stdout)
+
+    def test_upgrade_stops_running_app_reinstalls_and_refreshes_caches(self):
+        apps_dir = self.data_home / "flatpak/exports/share/applications"
+        icons_dir = self.data_home / "flatpak/exports/share/icons/hicolor"
+        apps_dir.mkdir(parents=True)
+        icons_dir.mkdir(parents=True)
+        result, commands = self.install(installed=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info_idx = commands.index(["flatpak", "info", "--user", "io.github.mtharpe.gnome_calendar"])
+        kill_idx = commands.index(["flatpak", "kill", "io.github.mtharpe.gnome_calendar"])
+        install_idx = commands.index(["flatpak", "install", "--user", "--noninteractive", "--reinstall",
+                                      "--assumeyes", "--bundle", str(self.bundle / "gnome-calendar.flatpak")])
+        self.assertLess(info_idx, kill_idx)
+        self.assertLess(kill_idx, install_idx)
+        self.assertIn(["update-desktop-database", "-q", str(apps_dir)], commands)
+        self.assertIn(["gtk-update-icon-cache", "-f", "-t", "-q", str(icons_dir)], commands)
+        self.assertIn("upgraded in place", result.stdout)
+        self.assertIn("~/.var/app/io.github.mtharpe.gnome_calendar/", result.stdout)
 
     def test_root_is_refused_before_anything_is_installed(self):
         result, commands = self.install(uid=0)
@@ -277,8 +325,9 @@ class CalendarPackageTest(unittest.TestCase):
         env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}",
                    CALENDAR_RELEASE_DIR=str(release), CALENDAR_CONTAINER_STATE=str(self.folder / "sdk-state"),
                    CALENDAR_FLATPAK_RESOLVER_WORKAROUND="0", CALENDAR_PROFILE=profile)
-        # Under GitHub Actions build.sh refuses the private profile (tested below).
+        # Under CI (GITHUB_ACTIONS or CIRCLECI) build.sh refuses the private profile (tested below).
         env.pop("GITHUB_ACTIONS", None)
+        env.pop("CIRCLECI", None)
         result = subprocess.run(["bash", str(ROOT / "build.sh")], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((release / "gnome-calendar-custom/bundle.json").read_text())
@@ -303,6 +352,14 @@ class CalendarPackageTest(unittest.TestCase):
         # The owner's org.gnome.Calendar drop-in must never reach a workflow artifact (#73).
         for profile in ("private", "release"):
             env = dict(os.environ, CALENDAR_PROFILE=profile, GITHUB_ACTIONS="true")
+            result = subprocess.run(["bash", str(ROOT / "build.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, profile)
+            self.assertIn("Sprite", result.stderr)
+
+    def test_private_profile_is_refused_on_circleci(self):
+        for profile in ("private", "release"):
+            env = dict(os.environ, CALENDAR_PROFILE=profile, CIRCLECI="true")
+            env.pop("GITHUB_ACTIONS", None)
             result = subprocess.run(["bash", str(ROOT / "build.sh")], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2, profile)
             self.assertIn("Sprite", result.stderr)

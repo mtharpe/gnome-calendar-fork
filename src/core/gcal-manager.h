@@ -53,6 +53,9 @@ GcalTimeline*        gcal_manager_get_timeline                   (GcalManager   
 
 void                 gcal_manager_refresh                        (GcalManager        *self);
 
+void                 gcal_manager_refresh_if_stale               (GcalManager        *self,
+                                                                  gint64              max_age_seconds);
+
 void                 gcal_manager_create_event                   (GcalManager        *self,
                                                                   GcalEvent          *event);
 

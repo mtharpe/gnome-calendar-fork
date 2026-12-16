@@ -74,7 +74,18 @@ PY
 app_id=$(printf '%s\n' "$bundle_info" | sed -n '1p')
 branch=$(printf '%s\n' "$bundle_info" | sed -n '2p')
 
-flatpak install --user --reinstall --assumeyes "$bundle_dir/gnome-calendar.flatpak"
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+
+is_upgrade=0
+if flatpak info --user "$app_id" >/dev/null 2>&1; then
+    is_upgrade=1
+    echo "Upgrading $app_id in place (preserving calendars, settings, and conferencing connections)..."
+    flatpak kill "$app_id" >/dev/null 2>&1 || true
+else
+    echo "Installing $app_id..."
+fi
+
+flatpak install --user --noninteractive --reinstall --assumeyes --bundle "$bundle_dir/gnome-calendar.flatpak"
 gnome-extensions install --force "$bundle_dir/calendar-reminders.shell-extension.zip"
 flatpak make-current --user "$app_id" "$branch"
 enabled_now=1
@@ -84,12 +95,13 @@ if ! gnome-extensions enable "$extension_uuid"; then
     enabled_now=0
 fi
 
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 for legacy in $legacy_extension_uuids; do
     gnome-extensions disable "$legacy" >/dev/null 2>&1 || true
     gnome-extensions uninstall "$legacy" >/dev/null 2>&1 || true
     # Without a running Shell, uninstall cannot reach it: remove the copy an
     # earlier installer put in the user's extension folder, and nothing else.
-    legacy_dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$legacy"
+    legacy_dir="$data_home/gnome-shell/extensions/$legacy"
     if [ -d "$legacy_dir" ] && [ ! -L "$legacy_dir" ] &&
         grep -q "\"uuid\": *\"$legacy\"" "$legacy_dir/metadata.json" 2>/dev/null; then
         rm -rf -- "$legacy_dir"
@@ -117,5 +129,23 @@ if [ -n "$enabled" ]; then
     gsettings set org.gnome.shell enabled-extensions "$enabled"
 fi
 
-echo 'Calendar and its reminder extension are installed together.'
+# Refresh desktop and icon caches so launcher/icon updates show immediately.
+for dir in \
+    "$data_home/flatpak/exports/share/applications" \
+    "$data_home/applications"
+do
+    if [ -d "$dir" ] && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "$dir" 2>/dev/null || true
+    fi
+done
+if [ -d "$data_home/flatpak/exports/share/icons/hicolor" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t -q "$data_home/flatpak/exports/share/icons/hicolor" 2>/dev/null || true
+fi
+
+if [ "$is_upgrade" = 1 ]; then
+    echo "Calendar ($app_id) and its reminder extension have been upgraded in place."
+    echo "Your calendars, settings, and conferencing connections in ~/.var/app/$app_id/ were preserved."
+else
+    echo "Calendar ($app_id) and its reminder extension are installed together."
+fi
 echo 'Sign out and back in to load the installed extension update.'

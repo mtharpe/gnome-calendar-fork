@@ -1,9 +1,10 @@
 #!/bin/bash
 # Refuses a release whose tag does not point at the commit being built.
-# Used once by .github/workflows/release.yml, early in on-main, to fail before the
-# builds. The later checks that count (a tag moved or a release created while the
-# run was going) are in tools/ci/owner_assertion.py (_preflight_tag, re-run when
-# the pre-tag approval is verified) and tools/ci/release_transaction.py (the
+# Standalone form of the release-tag check. The CircleCI publisher applies the
+# same rule in tools/ci/publish-circleci-release.py, which refuses a tag that
+# already points at another commit. The checks a tag move or a concurrent release
+# needs are in tools/ci/owner_assertion.py (_preflight_tag, re-run when the
+# pre-tag approval is verified) and tools/ci/release_transaction.py (the
 # create-tag and publish phases).
 #
 # Environment: TAG (tag to release), SHA (built commit), GH_REPO (owner/name),
@@ -14,7 +15,10 @@
 #   - Existing tag (lightweight, annotated or nested annotated): it is peeled to its
 #     commit, which must be $SHA. A dispatch naming a tag already on $SHA with no
 #     release yet is allowed: that is the retry path.
-#   - A release for the tag must not exist yet.
+#   - No release for the tag may exist yet, draft or published (#85). The check lists
+#     the releases (tools/ci/release_transaction.py --check-release-absent): GET
+#     releases/tags/{tag} never shows drafts. This job's read-only token sees a draft
+#     only with push access, so the create-tag phase checks again with the write token.
 #   - Any API error other than 404 fails closed.
 # Accepted leftover risk: someone else creating the tag between this check and the
 # create. The repository is private with a single maintainer.
@@ -60,13 +64,5 @@ case "$rc" in
   *) echo "Cannot look up tag $TAG; refusing to release." >&2; exit 1 ;;
 esac
 
-rc=0
-out=$(gh release view "$TAG" 2>&1) || rc=$?
-if [[ $rc -eq 0 ]]; then
-  echo "A release for $TAG already exists; refusing to touch it." >&2; exit 1
-fi
-# gh exits 1 both for "release not found" and for real errors; only the former is fine.
-if ! grep -qi 'release not found' <<<"$out"; then
-  echo "Cannot look up the release for $TAG ($out); refusing to release." >&2; exit 1
-fi
-echo "No release for $TAG yet."
+# Any API error, a malformed list or any release named $TAG fails closed.
+python3 -I "$(dirname "$0")/release_transaction.py" --check-release-absent

@@ -168,6 +168,8 @@ on_search_finished_cb (GObject      *source_object,
 
   self = GCAL_SEARCH_BUTTON (user_data);
   model = gcal_search_engine_search_finish (GCAL_SEARCH_ENGINE (source_object), result, &error);
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    GCAL_RETURN ();
 
   set_model (self, model);
 
@@ -352,21 +354,13 @@ gcal_search_button_dispose (GObject *object)
 {
   GcalSearchButton *self = (GcalSearchButton *)object;
 
-  g_clear_pointer (&self->popover, gtk_widget_unparent);
-
-  G_OBJECT_CLASS (gcal_search_button_parent_class)->dispose (object);
-}
-
-static void
-gcal_search_button_finalize (GObject *object)
-{
-  GcalSearchButton *self = (GcalSearchButton *)object;
-
   g_clear_handle_id (&self->search_timeout_id, g_source_remove);
   g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
 
-  G_OBJECT_CLASS (gcal_search_button_parent_class)->finalize (object);
+  g_clear_pointer (&self->popover, gtk_widget_unparent);
+
+  G_OBJECT_CLASS (gcal_search_button_parent_class)->dispose (object);
 }
 
 static void
@@ -376,7 +370,6 @@ gcal_search_button_class_init (GcalSearchButtonClass *klass)
   GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
 
   object_class->dispose = gcal_search_button_dispose;
-  object_class->finalize = gcal_search_button_finalize;
 
   gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/calendar/ui/gui/gcal-search-button.ui");
 

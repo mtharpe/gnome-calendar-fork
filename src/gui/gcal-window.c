@@ -32,6 +32,7 @@
 #include "gcal-event-editor-dialog.h"
 #include "gcal-event-removal.h"
 #include "gcal-event-widget.h"
+#include "gcal-inbox-button.h"
 #include "gcal-manager.h"
 #include "gcal-month-view.h"
 #include "gcal-quick-add-popover.h"
@@ -124,6 +125,7 @@ struct _GcalWindow
   GtkWidget              *agenda_view;
   GtkWidget              *date_chooser;
   GcalSyncIndicator      *sync_indicator;
+  GtkWidget              *inbox_button;
   GtkWidget              *search_button;
   AdwNavigationSplitView *split_view;
 
@@ -158,6 +160,7 @@ struct _GcalWindow
   AdwToast           *delete_event_toast;
 
   guint               open_edit_dialog_timeout_id;
+  GCancellable       *filter_ics_cancellable;
 
   /* weather management */
   GcalWeatherSettings *weather_settings;
@@ -437,12 +440,17 @@ content_title (GcalWindow     *self,
 static inline void
 free_file_filter_result (FileFilterResult *self)
 {
+  if (!self)
+    return;
+
   g_list_free_full (self->ics_files, g_object_unref);
   g_list_free_full (self->invalid_files, g_object_unref);
+  g_free (self);
 }
 
 static inline gboolean
-is_ics_file (GFile *file)
+is_ics_file (GFile        *file,
+             GCancellable *cancellable)
 {
   g_autoptr (GFileInfo) file_info = NULL;
   g_autoptr (GError) error = NULL;
@@ -450,7 +458,7 @@ is_ics_file (GFile *file)
   file_info = g_file_query_info (file,
                                  G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
                                  G_FILE_QUERY_INFO_NONE,
-                                 NULL,
+                                 cancellable,
                                  &error);
 
   if (error)
@@ -481,20 +489,35 @@ filter_ics_files_thread (GTask        *task,
     {
       GFile *file = G_FILE (iter->data);
 
-      if (is_ics_file (file))
+      if (g_cancellable_is_cancelled (cancellable))
+        {
+          free_file_filter_result (result);
+          g_task_return_error_if_cancelled (task);
+          return;
+        }
+
+      if (is_ics_file (file, cancellable))
         result->ics_files = g_list_prepend (result->ics_files, g_object_ref (file));
       else
         result->invalid_files = g_list_prepend (result->invalid_files, g_object_ref (file));
     }
 
-  g_task_return_pointer (task, result, NULL);
+  if (g_cancellable_is_cancelled (cancellable))
+    {
+      free_file_filter_result (result);
+      g_task_return_error_if_cancelled (task);
+      return;
+    }
+
+  g_task_return_pointer (task, result, (GDestroyNotify) free_file_filter_result);
 }
 
 static FileFilterResult*
-filter_ics_files_finish (GAsyncResult  *result,
+filter_ics_files_finish (GcalWindow    *self,
+                         GAsyncResult  *result,
                          GError       **error)
 {
-  g_return_val_if_fail (g_task_is_valid (result, NULL), NULL);
+  g_return_val_if_fail (g_task_is_valid (result, self), NULL);
   return g_task_propagate_pointer (G_TASK (result), error);
 }
 
@@ -508,10 +531,26 @@ filter_ics_files (GcalWindow          *self,
 
   files_copy = g_slist_copy_deep (files, (GCopyFunc) g_object_ref, NULL);
 
-  task = g_task_new (NULL, NULL, callback, self);
+  if (!self->filter_ics_cancellable)
+    self->filter_ics_cancellable = g_cancellable_new ();
+
+  task = g_task_new (self, self->filter_ics_cancellable, callback, NULL);
   g_task_set_task_data (task, g_steal_pointer (&files_copy), (GDestroyNotify) free_file_slist_full);
   g_task_set_source_tag (task, filter_ics_files);
   g_task_run_in_thread (task, filter_ics_files_thread);
+}
+
+static void
+close_import_dialog (GcalWindow *self)
+{
+  GtkWidget *dialog = self->import_dialog;
+
+  if (!dialog)
+    return;
+
+  g_object_remove_weak_pointer (G_OBJECT (dialog), (gpointer *) &self->import_dialog);
+  self->import_dialog = NULL;
+  adw_dialog_force_close (ADW_DIALOG (dialog));
 }
 
 static void
@@ -672,10 +711,10 @@ on_window_new_event_cb (GSimpleAction *action,
   g_autoptr (ECalComponent) comp = NULL;
   g_autoptr (GDateTime) start = NULL;
   g_autoptr (GDateTime) end = NULL;
+  g_autoptr (GcalEvent) event = NULL;
   GcalCalendar *default_calendar;
   GcalManager *manager;
   GcalWindow *self;
-  GcalEvent *event;
 
   self = GCAL_WINDOW (user_data);
   start = g_date_time_new_utc (g_date_time_get_year (self->active_date),
@@ -949,10 +988,10 @@ create_event_detailed_cb (GcalView   *view,
   GcalContext *context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
   g_autoptr (GDateTime) range_start = NULL;
   g_autoptr (GDateTime) range_end = NULL;
+  g_autoptr (GcalEvent) event = NULL;
   GcalCalendar *default_calendar;
   GcalManager *manager;
   ECalComponent *comp;
-  GcalEvent *event;
 
   manager = gcal_context_get_manager (context);
   range_start = gcal_range_get_start (range);
@@ -989,7 +1028,7 @@ event_preview_cb (GcalEventWidget        *event_widget,
 }
 
 static void
-day_selected (GcalWindow *self)
+active_date_changed_cb (GcalWindow *self)
 {
   update_active_date (self, gcal_view_get_date (GCAL_VIEW (self->date_chooser)));
 }
@@ -1088,7 +1127,7 @@ gcal_window_commit_pending_removal (GcalWindow *self)
 {
   g_return_if_fail (GCAL_IS_WINDOW (self));
   if (!self->delete_event_toast) return;
-  g_autoptr (AdwToast) toast = g_object_ref (self->delete_event_toast);
+  g_autoptr (AdwToast) toast = g_steal_pointer (&self->delete_event_toast);
   GcalEventRemoval *removal = g_object_get_data (G_OBJECT (toast), "removal");
   /* Do not depend on window disposal or a paused Undo timeout to begin the
    * write. Commit is idempotent; the dismissal callback may call it again. */
@@ -1129,9 +1168,7 @@ on_event_editor_dialog_remove_event_cb (GcalEventEditorDialog *edit_dialog,
   GCAL_ENTRY;
 
   has_deleted_event = self->delete_event_toast != NULL;
-  if (self->delete_event_toast)
-    adw_toast_dismiss (self->delete_event_toast);
-  self->delete_event_toast = NULL;
+  gcal_window_commit_pending_removal (self);
 
   toast = adw_toast_new (has_deleted_event ? _("Another event scheduled for deletion") : _("Event scheduled for deletion"));
   /* Removal commits on dismissal, so Undo must interrupt persistent notices
@@ -1187,25 +1224,25 @@ on_ics_files_filtered_cb (GObject      *source_object,
                           gpointer      data)
 {
   g_autoptr (GError) error = NULL;
-  g_autofree gchar* toast_title = NULL;
+  g_autofree gchar *toast_title = NULL;
   AdwToast *error_toast = NULL;
   GcalWindow *self;
   FileFilterResult *filter_result;
 
   GCAL_ENTRY;
 
-  self = GCAL_WINDOW (data);
-  filter_result = filter_ics_files_finish (result, &error);
+  self = GCAL_WINDOW (source_object);
+  filter_result = filter_ics_files_finish (self, result, &error);
 
-  if (error)
-    return;
+  if (error || !filter_result)
+    GCAL_RETURN ();
 
   // Creates an error toast if it's needed
   if (filter_result->invalid_files)
     {
       if (filter_result->invalid_files->next)
         {
-          toast_title = g_strdup(_("Could not import some files: Not ICS files"));
+          toast_title = g_strdup (_("Could not import some files: Not ICS files"));
         }
       else
         {
@@ -1217,17 +1254,16 @@ on_ics_files_filtered_cb (GObject      *source_object,
 
   if (filter_result->ics_files)
     {
-      g_clear_pointer (&self->import_dialog, gtk_widget_unparent);
+      close_import_dialog (self);
 
       self->import_dialog = gcal_import_dialog_new_for_file_list (filter_result->ics_files);
+      g_object_add_weak_pointer (G_OBJECT (self->import_dialog), (gpointer *) &self->import_dialog);
       adw_dialog_present (ADW_DIALOG (self->import_dialog), GTK_WIDGET (self));
-
-      g_object_add_weak_pointer (G_OBJECT (self->import_dialog), (gpointer *)&self->import_dialog);
 
       if (error_toast)
         gcal_import_dialog_add_toast (GCAL_IMPORT_DIALOG (self->import_dialog), error_toast);
     }
-  else
+  else if (error_toast)
     {
       adw_toast_overlay_add_toast (self->overlay, error_toast);
     }
@@ -1369,6 +1405,9 @@ gcal_window_dispose (GObject *object)
   /* A pending open runs on the views; they go with dispose (#29 R12). */
   g_clear_handle_id (&self->open_edit_dialog_timeout_id, g_source_remove);
 
+  g_cancellable_cancel (self->filter_ics_cancellable);
+  g_clear_object (&self->filter_ics_cancellable);
+
   timeline = gcal_manager_get_timeline (gcal_context_get_manager (context));
   gcal_timeline_remove_subscriber (timeline, GCAL_TIMELINE_SUBSCRIBER (self->week_view));
   gcal_timeline_remove_subscriber (timeline, GCAL_TIMELINE_SUBSCRIBER (self->month_view));
@@ -1376,12 +1415,11 @@ gcal_window_dispose (GObject *object)
   gcal_timeline_remove_subscriber (timeline, GCAL_TIMELINE_SUBSCRIBER (self->date_chooser));
 
   g_clear_pointer (&self->quick_add_popover, gtk_widget_unparent);
-  g_clear_pointer (&self->import_dialog, gtk_widget_unparent);
+  close_import_dialog (self);
 
   g_clear_weak_pointer (&self->last_focused_widget);
 
-  if (self->delete_event_toast)
-    adw_toast_dismiss (self->delete_event_toast);
+  gcal_window_commit_pending_removal (self);
 
   G_OBJECT_CLASS (gcal_window_parent_class)->dispose (object);
 }
@@ -1515,6 +1553,43 @@ gcal_window_unmap (GtkWidget *widget)
 }
 
 static void
+on_inbox_event_selected_cb (GcalInboxButton *inbox_button,
+                            GcalEvent       *event,
+                            GcalWindow      *self)
+{
+  g_autoptr (GDateTime) start = NULL;
+  const gchar *uid;
+
+  if (!event)
+    return;
+
+  start = gcal_event_get_all_day (event)
+            ? g_date_time_ref (gcal_event_get_date_start (event))
+            : g_date_time_to_local (gcal_event_get_date_start (event));
+  if (start)
+    g_object_set (self, "active-date", start, NULL);
+
+  uid = gcal_event_get_uid (event);
+  if (uid && *uid)
+    gcal_window_open_event_by_uuid (self, uid);
+}
+
+static void
+on_window_is_active_changed_cb (GcalWindow *self)
+{
+  GcalContext *context;
+  GcalManager *manager;
+
+  if (!gtk_window_is_active (GTK_WINDOW (self)))
+    return;
+
+  context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
+  manager = context ? gcal_context_get_manager (context) : NULL;
+  if (manager)
+    gcal_manager_refresh_if_stale (manager, 120);
+}
+
+static void
 gcal_window_class_init (GcalWindowClass *klass)
 {
   GObjectClass *object_class;
@@ -1525,6 +1600,7 @@ gcal_window_class_init (GcalWindowClass *klass)
   g_type_ensure (GCAL_TYPE_CALENDAR_NAVIGATION_BUTTON);
   g_type_ensure (GCAL_TYPE_DATE_CHOOSER);
   g_type_ensure (GCAL_TYPE_EVENT_EDITOR_DIALOG);
+  g_type_ensure (GCAL_TYPE_INBOX_BUTTON);
   g_type_ensure (GCAL_TYPE_CALENDAR_MANAGEMENT_DIALOG);
   g_type_ensure (GCAL_TYPE_MANAGER);
   g_type_ensure (GCAL_TYPE_MONTH_VIEW);
@@ -1582,6 +1658,7 @@ gcal_window_class_init (GcalWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, GcalWindow, overlay);
   gtk_widget_class_bind_template_child (widget_class, GcalWindow, split_view);
   gtk_widget_class_bind_template_child (widget_class, GcalWindow, sync_indicator);
+  gtk_widget_class_bind_template_child (widget_class, GcalWindow, inbox_button);
   gtk_widget_class_bind_template_child (widget_class, GcalWindow, search_button);
   gtk_widget_class_bind_template_child (widget_class, GcalWindow, views_stack);
   gtk_widget_class_bind_template_child (widget_class, GcalWindow, weather_settings);
@@ -1600,7 +1677,7 @@ gcal_window_class_init (GcalWindowClass *klass)
   gtk_widget_class_bind_template_callback (widget_class, close_new_event_widget);
   gtk_widget_class_bind_template_callback (widget_class, content_title);
   gtk_widget_class_bind_template_callback (widget_class, create_event_detailed_cb);
-  gtk_widget_class_bind_template_callback (widget_class, day_selected);
+  gtk_widget_class_bind_template_callback (widget_class, active_date_changed_cb);
   gtk_widget_class_bind_template_callback (widget_class, edit_event);
   gtk_widget_class_bind_template_callback (widget_class, event_activated);
   gtk_widget_class_bind_template_callback (widget_class, show_new_event_widget);
@@ -1615,6 +1692,7 @@ gcal_window_class_init (GcalWindowClass *klass)
   /* Change date related*/
   gtk_widget_class_bind_template_callback (widget_class, on_back_button_pressed_cb);
   gtk_widget_class_bind_template_callback (widget_class, on_forward_button_pressed_cb);
+  gtk_widget_class_bind_template_callback (widget_class, on_inbox_event_selected_cb);
 }
 
 static void
@@ -1696,6 +1774,10 @@ gcal_window_init (GcalWindow *self)
                            G_CALLBACK (on_week_start_day_changed_cb),
                            self,
                            G_CONNECT_SWAPPED);
+
+  g_signal_connect (self, "notify::is-active",
+                    G_CALLBACK (on_window_is_active_changed_cb),
+                    NULL);
 }
 
 /**
@@ -1786,10 +1868,9 @@ gcal_window_import_files (GcalWindow  *self,
 {
   g_return_if_fail (GCAL_IS_WINDOW (self));
 
-  g_clear_pointer (&self->import_dialog, gtk_widget_unparent);
+  close_import_dialog (self);
 
   self->import_dialog = gcal_import_dialog_new_for_files (files, n_files);
+  g_object_add_weak_pointer (G_OBJECT (self->import_dialog), (gpointer *) &self->import_dialog);
   adw_dialog_present (ADW_DIALOG (self->import_dialog), GTK_WIDGET (self));
-
-  g_object_add_weak_pointer (G_OBJECT (self->import_dialog), (gpointer *)&self->import_dialog);
 }

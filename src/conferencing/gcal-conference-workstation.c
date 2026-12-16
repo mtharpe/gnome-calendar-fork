@@ -48,8 +48,10 @@ static JsonObject *parse (GcalConferenceHttpResponse *response, JsonParser *pars
   if (!response || gcal_conference_http_response_get_status (response) != 200) return NULL;
   gsize size;
   const char *bytes = g_bytes_get_data (gcal_conference_http_response_get_body (response), &size);
-  if (size > 1024 * 1024 || !json_parser_load_from_data (parser, bytes, size, NULL) || !JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser))) return NULL;
-  return json_node_get_object (json_parser_get_root (parser));
+  if (size > 1024 * 1024 || !json_parser_load_from_data (parser, bytes, size, NULL)) return NULL;
+  JsonNode *root = json_parser_get_root (parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT (root)) return NULL;
+  return json_node_get_object (root);
 }
 static void on_sent (GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -79,7 +81,16 @@ static void
 on_organization (GObject *source, GAsyncResult *result, gpointer data)
 {
   g_autoptr (GTask) task = data;
-  g_autoptr (GcalConferenceHttpResponse) response = gcal_conference_http_send_finish (GCAL_CONFERENCE_HTTP (source), result, NULL);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceHttpResponse) response = gcal_conference_http_send_finish (GCAL_CONFERENCE_HTTP (source), result, &error);
+  if (!response)
+    {
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_task_return_error (task, g_steal_pointer (&error));
+      else
+        reject (task, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE, "Could not verify workstation organization");
+      return;
+    }
   g_autoptr (JsonParser) parser = json_parser_new ();
   JsonObject *object = parse (response, parser);
   JsonNode *node = object ? json_object_get_member (object, "value") : NULL;
@@ -98,7 +109,16 @@ on_identity (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr (GTask) task = data;
   Call *c = g_task_get_task_data (task);
   GcalConferenceWorkstation *self = g_task_get_source_object (task);
-  g_autoptr (GcalConferenceHttpResponse) response = gcal_conference_http_send_finish (GCAL_CONFERENCE_HTTP (source), result, NULL);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GcalConferenceHttpResponse) response = gcal_conference_http_send_finish (GCAL_CONFERENCE_HTTP (source), result, &error);
+  if (!response)
+    {
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_task_return_error (task, g_steal_pointer (&error));
+      else
+        reject (task, GCAL_CONFERENCE_ERROR_REMOTE_FAILURE, "Could not verify workstation account identity");
+      return;
+    }
   g_autoptr (JsonParser) parser = json_parser_new ();
   JsonObject *object = parse (response, parser);
   const char *subject = string (object, "id");
@@ -111,6 +131,7 @@ on_identity (GObject *source, GAsyncResult *result, gpointer data)
   c->name = g_strdup (string (object, google ? "name" : "displayName"));
   if (google) { verified (task, "https://accounts.google.com"); return; }
   g_autoptr (GcalConferenceHttpRequest) request = gcal_conference_http_request_new ("GET", "https://graph.microsoft.com/v1.0/organization?$select=id", c->token, NULL, NULL, NULL);
+  if (!request) { reject (task, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Workstation sign-in returned an invalid access token"); return; }
   gcal_conference_http_send_async (self->http, request, g_task_get_cancellable (task), on_organization, g_object_ref (task));
 }
 static void
@@ -119,7 +140,10 @@ on_token (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr (GTask) task = data;
   Call *c = g_task_get_task_data (task);
   GcalConferenceWorkstation *self = g_task_get_source_object (task);
-  g_autoptr (GVariant) reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, NULL);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GVariant) reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
+  if (!reply && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    { g_task_return_error (task, g_steal_pointer (&error)); return; }
   const char *token = NULL;
   gint expires = 0;
   if (reply) g_variant_get (reply, "(&si)", &token, &expires);
@@ -127,6 +151,7 @@ on_token (GObject *source, GAsyncResult *result, gpointer data)
   c->token = g_strdup (token);
   const char *uri = g_str_equal (c->provider, "meet") ? "https://www.googleapis.com/oauth2/v2/userinfo" : "https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName,displayName";
   g_autoptr (GcalConferenceHttpRequest) request = gcal_conference_http_request_new ("GET", uri, c->token, NULL, NULL, NULL);
+  if (!request) { reject (task, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Workstation sign-in returned an invalid access token"); return; }
   gcal_conference_http_send_async (self->http, request, g_task_get_cancellable (task), on_identity, g_object_ref (task));
 }
 static void
@@ -134,7 +159,10 @@ on_accounts (GObject *source, GAsyncResult *result, gpointer data)
 {
   g_autoptr (GTask) task = data;
   Call *c = g_task_get_task_data (task);
-  g_autoptr (GVariant) reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, NULL);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GVariant) reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
+  if (!reply && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    { g_task_return_error (task, g_steal_pointer (&error)); return; }
   g_autofree char *found = NULL;
   if (reply)
     {
@@ -174,20 +202,41 @@ static void on_bus (GObject *source, GAsyncResult *result, gpointer data)
 {
   g_autoptr (GTask) task = data;
   Call *c = g_task_get_task_data (task);
-  c->bus = g_bus_get_finish (result, NULL);
+  g_autoptr (GError) error = NULL;
+  c->bus = g_bus_get_finish (result, &error);
   if (c->bus) get_accounts (task);
+  else if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) g_task_return_error (task, g_steal_pointer (&error));
   else reject (task, GCAL_CONFERENCE_ERROR_AUTH_REQUIRED, "Online Accounts is unavailable");
 }
 static gboolean allowed_request (const char *provider, GcalConferenceHttpRequest *request)
 {
-  g_autoptr (GUri) uri = g_uri_parse (gcal_conference_http_request_get_uri (request), G_URI_FLAGS_NONE, NULL);
+  const char *raw_uri = gcal_conference_http_request_get_uri (request);
+  g_autoptr (GUri) uri = raw_uri ? g_uri_parse (raw_uri, G_URI_FLAGS_ENCODED, NULL) : NULL;
+  const char *host = uri ? g_uri_get_host (uri) : NULL;
   const char *path = uri ? g_uri_get_path (uri) : NULL;
-  if (!uri || g_strcmp0 (g_uri_get_scheme (uri), "https") || g_uri_get_port (uri) > 0 || g_uri_get_fragment (uri) || g_uri_get_userinfo (uri) || !path) return FALSE;
-  if (g_str_equal (provider, "meet")) return !g_ascii_strcasecmp (g_uri_get_host (uri), "www.googleapis.com") &&
+  if (!uri || !host || !*host || g_strcmp0 (g_uri_get_scheme (uri), "https") || g_uri_get_port (uri) > 0 || g_uri_get_fragment (uri) || g_uri_get_userinfo (uri) || !path) return FALSE;
+  /* Check the raw path before GUri dot-segment normalization strips /./ or /../. */
+  const char *authority = strstr (raw_uri, "://");
+  const char *raw_path_start = authority ? strchr (authority + 3, '/') : NULL;
+  if (!raw_path_start) return FALSE;
+  const char *raw_path_end = strpbrk (raw_path_start, "?#");
+  g_autofree char *raw_path = raw_path_end ? g_strndup (raw_path_start, raw_path_end - raw_path_start) : g_strdup (raw_path_start);
+  g_autofree char *lower_raw = g_ascii_strdown (raw_path, -1);
+  g_autofree char *lower_path = g_ascii_strdown (path, -1);
+  if (strstr (lower_raw, "//") || strstr (lower_raw, "/./") || strstr (lower_raw, "/../") ||
+      g_str_has_suffix (lower_raw, "/.") || g_str_has_suffix (lower_raw, "/..") ||
+      strstr (lower_raw, "%2f") || strstr (lower_raw, "%2e") || strstr (lower_raw, "%5c") ||
+      strchr (lower_raw, '\\') ||
+      strstr (lower_path, "//") || strstr (lower_path, "/./") || strstr (lower_path, "/../") ||
+      g_str_has_suffix (lower_path, "/.") || g_str_has_suffix (lower_path, "/..") ||
+      strstr (lower_path, "%2f") || strstr (lower_path, "%2e") || strstr (lower_path, "%5c") ||
+      strchr (lower_path, '\\'))
+    return FALSE;
+  if (g_str_equal (provider, "meet")) return !g_ascii_strcasecmp (host, "www.googleapis.com") &&
     (g_str_has_prefix (path, "/calendar/v3/calendars/") ||
      (g_str_equal (gcal_conference_http_request_get_method (request), "GET") &&
       (g_str_has_prefix (path, "/calendar/v3/users/me/calendarList/") || g_str_equal (path, "/calendar/v3/users/me/calendarList"))));
-  return !g_ascii_strcasecmp (g_uri_get_host (uri), "graph.microsoft.com") &&
+  return !g_ascii_strcasecmp (host, "graph.microsoft.com") &&
     (g_str_has_prefix (path, "/v1.0/me/calendars/") ||
      (g_str_equal (gcal_conference_http_request_get_method (request), "GET") && g_str_equal (path, "/v1.0/me/calendars")) ||
      g_str_has_prefix (path, "/v1.0/me/events/") || g_str_equal (path, "/v1.0/me/events") || g_str_equal (path, "/v1.0/me/calendar"));
@@ -196,6 +245,7 @@ static void start (GcalConferenceWorkstation *self, const char *provider, const 
 {
   g_autoptr (GTask) task = g_task_new (self, cancel, cb, data);
   g_task_set_source_tag (task, tag); g_task_set_check_cancellable (task, FALSE);
+  if (g_task_return_error_if_cancelled (task)) return;
   if ((!g_str_equal (provider, "meet") && !g_str_equal (provider, "teams")) || !account || !g_str_has_prefix (account, "goa:") || !account[4] ||
       !uuid || !g_uuid_string_is_valid (uuid) || (request && !allowed_request (provider, request)))
     { reject (task, GCAL_CONFERENCE_ERROR_INELIGIBLE, "Choose the matching calendar's workstation account"); return; }

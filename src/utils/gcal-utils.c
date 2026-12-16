@@ -130,6 +130,8 @@ gcal_util_get_weekday (gint i)
 gchar*
 gcal_util_get_month_name (gint i)
 {
+  g_return_val_if_fail (i >= 0 && i < 12, NULL);
+
   return nl_langinfo (month_item[i]);
 }
 
@@ -336,8 +338,12 @@ gcal_util_build_component_from_details (const gchar *summary,
   e_cal_component_datetime_free (dt);
 
   /* End date */
+  g_autoptr (GDateTime) owned_final_date = NULL;
   if (!final_date)
-    final_date = g_date_time_add_days (initial_date, 1);
+    {
+      owned_final_date = g_date_time_add_days (initial_date, 1);
+      final_date = owned_final_date;
+    }
 
   itt = gcal_date_time_to_icaltime (final_date);
   i_cal_time_set_timezone (itt, tz);
@@ -554,6 +560,7 @@ gcal_util_filter_children_by_uid_and_modtype (GtkWidget             *widget,
   if (event && mod != GCAL_RECURRENCE_MOD_THIS_ONLY)
     {
       g_autofree gchar *id_prefix = NULL;
+      gsize id_prefix_len;
       ECalComponentId *id;
       ECalComponent *component;
       GcalCalendar *calendar;
@@ -562,6 +569,7 @@ gcal_util_filter_children_by_uid_and_modtype (GtkWidget             *widget,
       calendar = gcal_event_get_calendar (event);
       id = e_cal_component_get_id (component);
       id_prefix = g_strdup_printf ("%s:%s", gcal_calendar_get_id (calendar), e_cal_component_id_get_uid (id));
+      id_prefix_len = strlen (id_prefix);
 
       for (child = gtk_widget_get_first_child (widget);
            child;
@@ -569,6 +577,7 @@ gcal_util_filter_children_by_uid_and_modtype (GtkWidget             *widget,
         {
           GcalEventWidget *event_widget;
           GcalEvent *ev;
+          const gchar *ev_uid;
 
           /* Safeguard against stray widgets */
           if (!GCAL_IS_EVENT_WIDGET (child))
@@ -576,11 +585,13 @@ gcal_util_filter_children_by_uid_and_modtype (GtkWidget             *widget,
 
           event_widget = GCAL_EVENT_WIDGET (child);
           ev = gcal_event_widget_get_event (event_widget);
+          ev_uid = gcal_event_get_uid (ev);
 
-          if (g_str_equal (gcal_event_get_uid (ev), uid))
+          if (g_str_equal (ev_uid, uid))
             continue;
 
-          if (!g_str_has_prefix (gcal_event_get_uid (ev), id_prefix))
+          if (!g_str_has_prefix (ev_uid, id_prefix) ||
+              (ev_uid[id_prefix_len] != '\0' && ev_uid[id_prefix_len] != ':'))
             continue;
 
           if (mod == GCAL_RECURRENCE_MOD_ALL)
@@ -696,10 +707,11 @@ gcal_util_extract_google_section (const gchar  *description,
 {
   g_autofree gchar *actual_description = NULL;
   g_autofree gchar *meeting_url = NULL;
-  gssize description_len;
+  gsize description_len;
   gsize delimiter_len;
-  gchar *first_delimiter;
-  gchar *last_delimiter;
+  const gchar *first_delimiter;
+  const gchar *section_start;
+  const gchar *last_delimiter;
 
   if (!description)
     return FALSE;
@@ -712,26 +724,32 @@ gcal_util_extract_google_section (const gchar  *description,
     return FALSE;
 
   delimiter_len = strlen (GOOGLE_DELIMITER);
-  last_delimiter = g_strstr_len (first_delimiter + delimiter_len,
-                                 description_len,
+  section_start = first_delimiter + delimiter_len;
+  last_delimiter = g_strstr_len (section_start,
+                                 description_len - (section_start - description),
                                  GOOGLE_DELIMITER);
   if (!last_delimiter)
     return FALSE;
 
   if (out_description)
-    actual_description = g_utf8_substring (description, 0, first_delimiter - description);
+    actual_description = g_strndup (description, first_delimiter - description);
 
   if (out_meeting_url)
     {
-      gchar *google_section_start;
-      gchar *meet_url_start;
+      const gchar *meet_url_start;
 
-      google_section_start = first_delimiter + delimiter_len;
-      meet_url_start = g_strstr_len (google_section_start,
-                                     first_delimiter - description - delimiter_len,
+      meet_url_start = g_strstr_len (section_start,
+                                     last_delimiter - section_start,
                                      "https://meet.google.com");
       if (meet_url_start)
-        meeting_url = g_utf8_substring (meet_url_start, 0, strlen ("https://meet.google.com/xxx-xxxx-xxx"));
+        {
+          const gchar *end = meet_url_start;
+
+          while (end < last_delimiter && *end != '\0' && !g_ascii_isspace (*end))
+            end++;
+
+          meeting_url = g_strndup (meet_url_start, end - meet_url_start);
+        }
     }
 
   if (out_description)
@@ -750,10 +768,11 @@ gcal_util_extract_teams_section (const gchar  *description,
 {
   g_autofree gchar *actual_description = NULL;
   g_autofree gchar *meeting_url = NULL;
-  gssize description_len;
+  gsize description_len;
   gsize delimiter_len;
-  gchar *first_delimiter;
-  gchar *last_delimiter;
+  const gchar *first_delimiter;
+  const gchar *section_start;
+  const gchar *last_delimiter;
 
   if (!description)
     return FALSE;
@@ -766,28 +785,42 @@ gcal_util_extract_teams_section (const gchar  *description,
     return FALSE;
 
   delimiter_len = strlen (TEAMS_DELIMITER);
-  last_delimiter = g_strstr_len (first_delimiter + delimiter_len,
-                                 description_len,
+  section_start = first_delimiter + delimiter_len;
+  last_delimiter = g_strstr_len (section_start,
+                                 description_len - (section_start - description),
                                  TEAMS_DELIMITER);
   if (!last_delimiter)
     return FALSE;
 
   if (out_description)
-    actual_description = g_utf8_substring (description, 0, first_delimiter - description);
+    actual_description = g_strndup (description, first_delimiter - description);
 
   if (out_meeting_url)
     {
-      gchar *teams_section_start;
-      gchar *meet_url_start;
+      const gchar *meet_url_start;
 
-      teams_section_start = first_delimiter + delimiter_len;
-      meet_url_start = g_strstr_len (teams_section_start,
-                                     last_delimiter - first_delimiter,
+      meet_url_start = g_strstr_len (section_start,
+                                     last_delimiter - section_start,
                                      "https://teams.microsoft.com");
       if (meet_url_start)
         {
-          char *end = g_strstr_len (meet_url_start + 1, -1, "\n");
-          meeting_url = g_utf8_substring (meet_url_start, 0, end - meet_url_start);
+          const gchar *end = g_strstr_len (meet_url_start,
+                                           last_delimiter - meet_url_start,
+                                           "\n");
+
+          if (!end)
+            {
+              end = meet_url_start;
+              while (end < last_delimiter && *end != '\0' && !g_ascii_isspace (*end))
+                end++;
+            }
+          else
+            {
+              while (end > meet_url_start && g_ascii_isspace (end[-1]))
+                end--;
+            }
+
+          meeting_url = g_strndup (meet_url_start, end - meet_url_start);
         }
     }
 
@@ -851,13 +884,14 @@ static gsize
 notes_parse_tag (const gchar  *p,
                  gchar       **out_name,
                  gboolean     *out_closing,
-                 gboolean     *out_known)
+                 gboolean     *out_known,
+                 gboolean     *out_self_closing)
 {
   const gchar *q = p + 1;
   const gchar *name;
   gsize name_len;
   gchar quote = 0;
-  gboolean closing = FALSE, known = FALSE, namespaced = FALSE;
+  gboolean closing = FALSE, known = FALSE, namespaced = FALSE, self_closing = FALSE;
   g_autofree gchar *lower = NULL;
   guint i;
 
@@ -883,7 +917,10 @@ notes_parse_tag (const gchar  *p,
   q += name_len;
 
   if (*q == '/' && q[1] == '>')
-    q++;
+    {
+      self_closing = !closing;
+      q++;
+    }
   else if (*q != '>' && !g_ascii_isspace (*q))
     return 0;
 
@@ -903,6 +940,9 @@ notes_parse_tag (const gchar  *p,
   if (*q != '>')
     return 0;
 
+  if (!closing && q > p + 1 && q[-1] == '/')
+    self_closing = TRUE;
+
   lower = g_ascii_strdown (name, name_len);
   for (i = 0; notes_known_tags[i]; i++)
     {
@@ -916,6 +956,8 @@ notes_parse_tag (const gchar  *p,
   *out_name = g_steal_pointer (&lower);
   *out_closing = closing;
   *out_known = known || namespaced;
+  if (out_self_closing)
+    *out_self_closing = self_closing;
   return q - p + 1;
 }
 
@@ -976,53 +1018,77 @@ notes_dup_href (const gchar *tag,
                 gsize        len)
 {
   g_autofree gchar *copy = g_strndup (tag, len);
-  g_autoptr (GString) decoded = NULL;
   const gchar *p = copy;
-  const gchar *end;
-  gchar quote = 0;
 
-  while ((p = strstr (p, "href")) != NULL)
+  /* Skip '<' and tag name */
+  if (*p == '<')
+    p++;
+  while (*p && !g_ascii_isspace (*p) && *p != '>' && *p != '/')
+    p++;
+
+  while (*p && *p != '>')
     {
-      const gchar *q = p + 4;
+      const gchar *attr_start;
+      const gchar *attr_end;
+      const gchar *val_start;
+      const gchar *val_end;
+      gchar quote = 0;
 
-      /* Only the attribute itself, not e.g. "data-href" */
-      if (p > copy && !g_ascii_isspace (p[-1]))
+      while (g_ascii_isspace (*p))
+        p++;
+      if (!*p || *p == '>')
+        break;
+      if (*p == '/')
         {
-          p = q;
+          if (p[1] == '>')
+            break;
+          p++;
           continue;
         }
 
-      while (g_ascii_isspace (*q))
-        q++;
-      if (*q != '=')
+      attr_start = p;
+      while (*p && !g_ascii_isspace (*p) && *p != '=' && *p != '>' && *p != '/')
+        p++;
+      attr_end = p;
+
+      while (g_ascii_isspace (*p))
+        p++;
+      if (*p != '=')
+        continue;
+      p++;
+      while (g_ascii_isspace (*p))
+        p++;
+
+      if (*p == '"' || *p == '\'')
+        quote = *p++;
+
+      val_start = p;
+      while (*p && (quote ? *p != quote : !g_ascii_isspace (*p) && *p != '>'))
+        p++;
+      val_end = p;
+
+      if (quote && *p == quote)
+        p++;
+
+      if (attr_end - attr_start == 4 &&
+          g_ascii_strncasecmp (attr_start, "href", 4) == 0)
         {
-          p = q;
-          continue;
-        }
-      q++;
-      while (g_ascii_isspace (*q))
-        q++;
+          g_autoptr (GString) decoded = g_string_new (NULL);
 
-      if (*q == '"' || *q == '\'')
-        quote = *q++;
-
-      for (end = q; *end && (quote ? *end != quote : !g_ascii_isspace (*end) && *end != '>'); end++)
-        ;
-
-      decoded = g_string_new (NULL);
-      for (const gchar *c = q; c < end;)
-        {
-          gsize entity = *c == '&' ? notes_decode_entity (c, decoded) : 0;
-
-          if (entity > 0)
+          for (const gchar *c = val_start; c < val_end;)
             {
-              c += entity;
-              continue;
-            }
-          g_string_append_c (decoded, *c++);
-        }
+              gsize entity = *c == '&' ? notes_decode_entity (c, decoded) : 0;
 
-      return g_strstrip (g_string_free (g_steal_pointer (&decoded), FALSE));
+              if (entity > 0)
+                {
+                  c += entity;
+                  continue;
+                }
+              g_string_append_c (decoded, *c++);
+            }
+
+          return g_strstrip (g_string_free (g_steal_pointer (&decoded), FALSE));
+        }
     }
 
   return NULL;
@@ -1045,7 +1111,7 @@ gcal_util_notes_has_html (const gchar *text)
           g_autofree gchar *name = NULL;
           gboolean closing, known = FALSE;
 
-          if (notes_parse_tag (p, &name, &closing, &known) > 0 && known)
+          if (notes_parse_tag (p, &name, &closing, &known, NULL) > 0 && known)
             return TRUE;
         }
       else if (*p == '&' && notes_decode_entity (p, scratch) > 0)
@@ -1102,8 +1168,8 @@ gcal_util_notes_to_markup (const gchar *description)
       if (html && *p == '<')
         {
           g_autofree gchar *name = NULL;
-          gboolean closing = FALSE, known = FALSE;
-          gsize len = notes_parse_tag (p, &name, &closing, &known);
+          gboolean closing = FALSE, known = FALSE, self_closing = FALSE;
+          gsize len = notes_parse_tag (p, &name, &closing, &known, &self_closing);
 
           if (len > 0)
             {
@@ -1127,15 +1193,18 @@ gcal_util_notes_to_markup (const gchar *description)
 
               p += len;
 
-              if (!closing && (g_str_equal (name, "style") || g_str_equal (name, "script") ||
-                               g_str_equal (name, "head")))
+              if (!closing && !self_closing &&
+                  (g_str_equal (name, "style") || g_str_equal (name, "script") ||
+                   g_str_equal (name, "head")))
                 {
                   g_autofree gchar *end_tag = g_strdup_printf ("</%s", name);
+                  gsize end_tag_len = strlen (end_tag);
                   const gchar *found = NULL, *q;
 
                   for (q = p; *q; q++)
                     {
-                      if (g_ascii_strncasecmp (q, end_tag, strlen (end_tag)) == 0)
+                      if (g_ascii_strncasecmp (q, end_tag, end_tag_len) == 0 &&
+                          (q[end_tag_len] == '>' || g_ascii_isspace (q[end_tag_len])))
                         {
                           found = q;
                           break;
@@ -1146,10 +1215,14 @@ gcal_util_notes_to_markup (const gchar *description)
                     {
                       gchar *end_name = NULL;
                       gboolean c, k;
-                      gsize elen = notes_parse_tag (found, &end_name, &c, &k);
+                      gsize elen = notes_parse_tag (found, &end_name, &c, &k, NULL);
 
                       g_free (end_name);
-                      p = found + (elen > 0 ? elen : strlen (end_tag));
+                      p = found + (elen > 0 ? elen : end_tag_len);
+                    }
+                  else
+                    {
+                      p += strlen (p);
                     }
                 }
               else if (g_str_equal (name, "br") ||
@@ -1283,6 +1356,8 @@ on_message_dialog_response_cb (GObject      *source_object,
     mod_type = GCAL_RECURRENCE_MOD_NONE;
 
   data = (AskRecurrenceData *) user_data;
+  g_clear_signal_handler (&data->unmap_handler, source_object);
+  g_clear_signal_handler (&data->response_handler, source_object);
   data->callback (data->event, mod_type, data->user_data);
   g_clear_object (&data->event);
   g_clear_object (&data->cancellable);
@@ -1293,6 +1368,8 @@ on_message_dialog_response_cb (GObject      *source_object,
  * Like Mac Calendar, only two scopes are offered: this event, or this event
  * and all that follow. Changing a whole series is left to the series planner,
  * which converts "all future" from the first meeting into a whole-series edit.
+ * Both choices always stay visible. Destructive policy: when deleting, both
+ * deleting responses are destructive; when modifying, neither is.
  */
 AdwDialog *
 gcal_util_new_recurrence_dialog (gboolean deleting)
@@ -1302,7 +1379,7 @@ gcal_util_new_recurrence_dialog (gboolean deleting)
   if (deleting)
     {
       dialog = adw_alert_dialog_new (_("Delete Recurring Event?"),
-                                     _("The event you are trying to delete is recurring. Which events should be deleted?"));
+                                     _("This event repeats. “All future events” means this one and every later one in the series; earlier events are kept."));
       adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
                                       "cancel", _("_Cancel"),
                                       "this-only", _("_Delete Only This Event"),
@@ -1314,7 +1391,7 @@ gcal_util_new_recurrence_dialog (gboolean deleting)
   else
     {
       dialog = adw_alert_dialog_new (_("Modify Recurring Event?"),
-                                     _("The event you are trying to modify is recurring. The changes you have selected should be applied to:"));
+                                     _("This event repeats. “All future events” means this one and every later one in the series; earlier events are not changed."));
       adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
                                       "cancel", _("_Cancel"),
                                       "this-only", _("_Only This Event"),
@@ -1360,7 +1437,33 @@ typedef struct
   GcalAskReplyScopeCallback callback;
   gpointer                  data;
   GCancellable             *cancellable;
+  gulong                    unmap_handler;
+  gulong                    response_handler;
+  gulong                    destroy_handler;
+  GWeakRef                  root;
 } AskReplyScopeData;
+
+static void
+clear_reply_scope_handlers (AskReplyScopeData *data,
+                            gpointer           dialog)
+{
+  g_autoptr (GtkRoot) root = g_weak_ref_get (&data->root);
+
+  g_clear_signal_handler (&data->unmap_handler, dialog);
+  g_clear_signal_handler (&data->response_handler, dialog);
+  if (root)
+    g_clear_signal_handler (&data->destroy_handler, root);
+  else
+    data->destroy_handler = 0;
+}
+
+static void
+on_reply_scope_dialog_responded_cb (AdwAlertDialog    *dialog,
+                                    const char        *response,
+                                    AskReplyScopeData *data)
+{
+  clear_reply_scope_handlers (data, dialog);
+}
 
 static void
 on_reply_scope_response_cb (GObject      *source,
@@ -1370,6 +1473,9 @@ on_reply_scope_response_cb (GObject      *source,
   g_autofree AskReplyScopeData *data = user_data;
   g_autoptr (GCancellable) cancellable = g_steal_pointer (&data->cancellable);
   const gchar *response;
+
+  clear_reply_scope_handlers (data, source);
+  g_weak_ref_clear (&data->root);
 
   response = adw_alert_dialog_choose_finish (ADW_ALERT_DIALOG (source), result);
 
@@ -1404,11 +1510,8 @@ gcal_util_ask_reply_scope (GtkWidget                 *parent,
   ask->callback = callback;
   ask->data = data;
   ask->cancellable = g_cancellable_new ();
-
-  /* Destroying the window doesn't answer the dialog; cancelling does (with Cancel) */
-  root = gtk_widget_get_root (parent);
-  if (root)
-    g_signal_connect_object (root, "destroy", G_CALLBACK (g_cancellable_cancel), ask->cancellable, G_CONNECT_SWAPPED);
+  root = parent ? gtk_widget_get_root (parent) : NULL;
+  g_weak_ref_init (&ask->root, root);
 
   dialog = adw_alert_dialog_new (_("Reply to Recurring Event?"),
                                  _("This event repeats. Which events is your reply for?"));
@@ -1420,6 +1523,10 @@ gcal_util_ask_reply_scope (GtkWidget                 *parent,
   adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "cancel");
   adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
 
+  ask->unmap_handler = g_signal_connect_object (dialog, "unmap", G_CALLBACK (g_cancellable_cancel), ask->cancellable, G_CONNECT_SWAPPED);
+  if (root)
+    ask->destroy_handler = g_signal_connect_object (root, "destroy", G_CALLBACK (g_cancellable_cancel), ask->cancellable, G_CONNECT_SWAPPED);
+  ask->response_handler = g_signal_connect (dialog, "response", G_CALLBACK (on_reply_scope_dialog_responded_cb), ask);
   adw_alert_dialog_choose (ADW_ALERT_DIALOG (dialog), parent, ask->cancellable, on_reply_scope_response_cb, ask);
 }
 

@@ -610,4 +610,53 @@ assert([...protocolText.matchAll(/\bclient\??\.([A-Za-z_$][\w$]*)/g)].every(([, 
 refusedBy(await runOperation(scheduler, [...loaded, placed(missingModule, 'text/javascript')]), 'scheduler_import',
     'A scheduler module beside a classic copy');
 refusedBy(await runOperation(scheduler, loaded), 'scheduler_import', 'An unloadable scheduler module');
+
+// 24-hour clock support, unsupported hourUnit refusal, HTTP 500 HTML -> remote_failure,
+// read-back meetingId/recurring checks, and zoom.com / multi-label subdomains.
+const draft24 = draft();
+delete draft24.result.meeting.startTime2;
+const prep24 = protocol.prepareCreate(draft24, {...model, hourUnit: 24}, {subject: 'host-A'}, request, policy());
+assert(!prep24.error && prep24.payload.startTime.value === '13:05', '24-hour schedule preparation failed');
+refusedBy(prepare(undefined, {}, policy(), {hourUnit: 10}), 'date_format', 'Unsupported hourUnit was accepted');
+refusedBy(prepare(undefined, {}, policy(), {hourUnit: undefined}), 'date_format', 'Missing hourUnit was accepted');
+const htmlResponse = status => ({status, headers: {get: () => 'text/html'}, body: {getReader: () => ({async read() { return {done: true}; }})}});
+assert((await protocol.preflight(model, {subject: 'host-A'}, request, async () => htmlResponse(500))).error === 'remote_failure',
+    'HTTP 500 HTML page was misclassified as auth_required');
+assert((await protocol.preflight(model, {subject: 'host-A'}, request, async () => htmlResponse(200))).error === 'auth_required',
+    'HTTP 200 HTML login page was not classified as auth_required');
+const save24 = {mn: 12345678901, joinLink: 'https://sub.company.zoom.com/j/12345678901?pwd=ok', hostId: 'host-A'};
+const client24 = {K: () => async () => save24};
+const fetch24 = async (url, options) => {
+    if (url === '/rest/meeting/schedule?meetingNumber=12345678901') {
+        const value = draft();
+        delete value.result.meeting.startTime2;
+        value.result.meeting.topic.value = request.title;
+        value.result.meeting.startDate.value = '12/05/2030';
+        value.result.meeting.startTime.value = '13:05';
+        value.result.meeting.timezone.value = request.timezone;
+        value.result.meeting.meetingId.value = false;
+        value.result.meeting.recurring.value = true;
+        value.result.meeting.recurringType.value = 'CLASSIC';
+        return jsonResponse(value);
+    }
+    return readFixture(url, options);
+};
+const created24 = await protocol.create({...model, hourUnit: 24}, owner, {...request, recurring: true}, client24, fetch24);
+assert(!created24.error && created24.readBack.startTime === '13:05' && created24.recurring === true,
+    '24-hour zoom.com recurring create did not return server-confirmed recurring');
+const fetchPmiReadBack = async (url, options) => {
+    if (url === '/rest/meeting/schedule?meetingNumber=12345678901') {
+        const value = draft();
+        value.result.meeting.topic.value = request.title;
+        value.result.meeting.startDate.value = '12/05/2030';
+        value.result.meeting.startTime.value = '1:05';
+        value.result.meeting.startTime2.value = 'PM';
+        value.result.meeting.timezone.value = request.timezone;
+        value.result.meeting.meetingId.value = true;
+        return jsonResponse(value);
+    }
+    return readFixture(url, options);
+};
+assert((await protocol.create(model, owner, request, client24, fetchPmiReadBack)).error === 'unknown_outcome',
+    'Read-back with PMI meetingId=true was adopted');
 print('Zoom web protocol: refusal details, pre-save refusals without a save, post-save outcomes and the page script passed');

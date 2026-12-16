@@ -135,6 +135,21 @@ unknown_create_and_disabled_build (Fixture *f, gconstpointer unused)
   g_autoptr (GcalConferenceProvider) disabled = gcal_conference_meet_new (f->http, f->credentials);
   g_assert_cmpuint (gcal_conference_provider_get_capabilities (disabled), ==, 0);
 }
+static void
+reconcile_never_adopts_lookalike (Fixture *f, gconstpointer unused)
+{
+  GAsyncResult *pending = NULL;
+  g_autoptr (GAsyncResult) result = NULL;
+  g_autoptr (GError) error = NULL;
+  /* A meeting with the request's title and time exists, but carries no
+   * app-generated marker. Reconcile does no search at all, so it cannot be adopted. */
+  gcal_test_conference_http_enqueue (f->http, 200, "{\"meetings\":[{\"id\":987654321,\"topic\":\"Calendar remains the invitation sender\",\"start_time\":\"2026-11-01T05:30:00Z\",\"join_url\":\"https://zoom.us/j/987654321\"}]}");
+  gcal_conference_provider_reconcile_async (f->provider, f->connection, f->request, NULL, completed, &pending);
+  result = await_result (&pending);
+  g_assert_null (gcal_conference_provider_reconcile_finish (f->provider, result, &error));
+  g_assert_error (error, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_UNKNOWN_OUTCOME);
+  g_assert_cmpuint (gcal_test_conference_http_get_n_requests (f->http), ==, 0);
+}
 int
 main (int argc, char **argv)
 {
@@ -142,5 +157,6 @@ main (int argc, char **argv)
   g_test_add ("/meet/create-inspect", Fixture, NULL, setup, create_and_inspect_without_calendar_payload, teardown);
   g_test_add ("/meet/denied-or-malformed", Fixture, NULL, setup, scope_denial_and_malformed_resource, teardown);
   g_test_add ("/meet/unknown-disabled", Fixture, NULL, setup, unknown_create_and_disabled_build, teardown);
+  g_test_add ("/meet/reconcile-lookalike", Fixture, NULL, setup, reconcile_never_adopts_lookalike, teardown);
   return g_test_run ();
 }

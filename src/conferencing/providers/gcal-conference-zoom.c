@@ -55,6 +55,19 @@ json_string (JsonObject *object, const char *name)
   JsonNode *node = json_object_get_member (object, name);
   return node && JSON_NODE_HOLDS_VALUE (node) && json_node_get_value_type (node) == G_TYPE_STRING ? json_node_get_string (node) : NULL;
 }
+static gboolean
+valid_meeting_id (const char *id)
+{
+  if (!id)
+    return FALSE;
+  gsize len = strlen (id);
+  if (len < 9 || len > 11)
+    return FALSE;
+  for (const char *p = id; *p; p++)
+    if (!g_ascii_isdigit (*p))
+      return FALSE;
+  return TRUE;
+}
 static GcalConferenceResource *
 parse_resource (GcalConferenceZoom *self, ZoomCall *call, GcalConferenceHttpResponse *response, GError **error)
 {
@@ -63,11 +76,17 @@ parse_resource (GcalConferenceZoom *self, ZoomCall *call, GcalConferenceHttpResp
   gsize size;
   const char *bytes = g_bytes_get_data (body, &size);
   g_autofree char *id = NULL;
+  g_autoptr (GUri) parsed_join = NULL;
+  g_autofree char *expected_path = NULL;
+  JsonNode *root;
   JsonObject *object;
   const char *host, *join;
-  if (!json_parser_load_from_data (parser, bytes, size, NULL) || !JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+  if (!json_parser_load_from_data (parser, bytes, size, NULL))
     goto invalid;
-  object = json_node_get_object (json_parser_get_root (parser));
+  root = json_parser_get_root (parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT (root))
+    goto invalid;
+  object = json_node_get_object (root);
   host = json_string (object, "host_id");
   join = json_string (object, "join_url");
   JsonNode *node = json_object_get_member (object, "id");
@@ -75,16 +94,37 @@ parse_resource (GcalConferenceZoom *self, ZoomCall *call, GcalConferenceHttpResp
     id = g_strdup_printf ("%" G_GINT64_FORMAT, json_node_get_int (node));
   else if (json_string (object, "id"))
     id = g_strdup (json_string (object, "id"));
-  if (!id || !*id || !host || g_strcmp0 (host, gcal_conference_connection_get_subject (call->connection)) ||
+  if (!valid_meeting_id (id) || !host || g_strcmp0 (host, gcal_conference_connection_get_subject (call->connection)) ||
       (call->resource && g_strcmp0 (id, call->resource->remote_id)) || !join ||
       !gcal_conference_event_validate_join_uri ("zoom", join))
+    goto invalid;
+  parsed_join = g_uri_parse (join, G_URI_FLAGS_ENCODED, NULL);
+  expected_path = g_strconcat ("/j/", id, NULL);
+  if (!parsed_join || g_strcmp0 (g_uri_get_path (parsed_join), expected_path) || g_uri_get_fragment (parsed_join))
+    goto invalid;
+  gboolean series_link = FALSE;
+  JsonNode *type_node = json_object_get_member (object, "type");
+  if (type_node)
+    {
+      if (!JSON_NODE_HOLDS_VALUE (type_node) || json_node_get_value_type (type_node) != G_TYPE_INT64)
+        goto invalid;
+      gint64 meeting_type = json_node_get_int (type_node);
+      if (meeting_type != 2 && meeting_type != 3)
+        goto invalid;
+      series_link = (meeting_type == 3);
+      if (call->action == CREATE && call->request && series_link != call->request->recurring)
+        goto invalid;
+    }
+  else if (call->action == CREATE && call->request)
+    series_link = call->request->recurring;
+  else
     goto invalid;
   GcalConferenceResource *resource = gcal_conference_resource_new ("zoom", gcal_conference_connection_get_uuid (call->connection),
                                                                    host, gcal_conference_connection_get_issuer (call->connection), id, join, NULL);
   /* SERIES_LINK describes this meeting, not the provider: type 2 creates a
    * fixed-time meeting that is not a reusable series link. */
   resource->capabilities = get_capabilities (GCAL_CONFERENCE_PROVIDER (self)) & ~GCAL_CONFERENCE_CAPABILITY_SERIES_LINK;
-  if (call->request && call->request->recurring)
+  if (series_link)
     resource->capabilities |= GCAL_CONFERENCE_CAPABILITY_SERIES_LINK;
   /* start_url, ZAK, host keys and other response fields never enter a resource. */
   return resource;
@@ -133,7 +173,13 @@ on_response (GObject *source, GAsyncResult *result, gpointer data)
   if (call->action == REMOVE)
     g_task_return_boolean (task, TRUE);
   else if (call->action == UPDATE)
-    g_task_return_pointer (task, gcal_conference_resource_copy (call->resource), (GDestroyNotify) gcal_conference_resource_free);
+    {
+      GcalConferenceResource *updated = gcal_conference_resource_copy (call->resource);
+      updated->capabilities = get_capabilities (GCAL_CONFERENCE_PROVIDER (self)) & ~GCAL_CONFERENCE_CAPABILITY_SERIES_LINK;
+      if (call->request && call->request->recurring)
+        updated->capabilities |= GCAL_CONFERENCE_CAPABILITY_SERIES_LINK;
+      g_task_return_pointer (task, updated, (GDestroyNotify) gcal_conference_resource_free);
+    }
   else
     {
       GcalConferenceResource *resource = parse_resource (self, call, response, &error);
@@ -184,8 +230,8 @@ run_async (GcalConferenceProvider *provider, GcalConferenceConnection *connectio
   g_autoptr (GTask) task = g_task_new (provider, cancel, callback, data);
   g_autoptr (GError) error = NULL;
   g_autoptr (GBytes) body = NULL;
-  g_autofree char *escaped = resource ? g_uri_escape_string (resource->remote_id, NULL, FALSE) : NULL;
-  g_autofree char *uri = action == CREATE ? g_strdup ("https://api.zoom.us/v2/users/me/meetings") : g_strconcat ("https://api.zoom.us/v2/meetings/", escaped, NULL);
+  g_autofree char *escaped = NULL;
+  g_autofree char *uri = NULL;
   g_autoptr (GcalConferenceHttpRequest) http_request = NULL;
   g_task_set_source_tag (task, tag);
   g_task_set_check_cancellable (task, FALSE);
@@ -199,6 +245,18 @@ run_async (GcalConferenceProvider *provider, GcalConferenceConnection *connectio
       g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_IDENTITY_MISMATCH, "Unsupported Zoom identity issuer");
       return;
     }
+  if (action != CREATE)
+    {
+      if (!resource || !valid_meeting_id (resource->remote_id))
+        {
+          g_task_return_new_error (task, GCAL_CONFERENCE_ERROR, GCAL_CONFERENCE_ERROR_INELIGIBLE, "Invalid recorded Zoom meeting ID");
+          return;
+        }
+      escaped = g_uri_escape_string (resource->remote_id, NULL, FALSE);
+      uri = g_strconcat ("https://api.zoom.us/v2/meetings/", escaped, NULL);
+    }
+  else
+    uri = g_strdup ("https://api.zoom.us/v2/users/me/meetings");
   if (action == CREATE || action == UPDATE)
     {
       if (!request || !request->start || !request->end || g_date_time_compare (request->start, request->end) >= 0)

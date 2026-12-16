@@ -50,7 +50,7 @@ def walk(items, on_args=None):
         if a == b"--proc":
             if i + 1 >= len(items):
                 sys.exit("bwrap-wrap.py: --proc without a destination argument")
-            out += [b"--bind", items[i + 1], items[i + 1]]
+            out += [b"--bind", b"/proc", items[i + 1]]
         elif a == b"--args" and on_args is not None:
             if i + 1 >= len(items):
                 sys.exit("bwrap-wrap.py: --args without a file descriptor argument")
@@ -85,9 +85,21 @@ def rewrite_fd(fdarg):
     # An argument file is itself walked with the same option rules (bwrap rejects --args inside it).
     items, _, unknown = walk(read_fd_items(fdarg))
     nfd = os.memfd_create("bwrap-args")
-    os.write(nfd, b"\0".join(items) + b"\0"); os.lseek(nfd, 0, os.SEEK_SET)
+    if items:
+        buf = memoryview(b"\0".join(items) + b"\0")
+        written = 0
+        while written < len(buf):
+            written += os.write(nfd, buf[written:])
+    os.lseek(nfd, 0, os.SEEK_SET)
     os.set_inheritable(nfd, True)
     return str(nfd).encode(), unknown
+
+
+VALIDATOR_PATHS = (
+    b"/usr/libexec/flatpak-validate-icon",
+    b"/usr/bin/flatpak-validate-icon",
+    b"/usr/lib/flatpak/flatpak-validate-icon",
+)
 
 
 def main(argv):
@@ -96,7 +108,7 @@ def main(argv):
     # hangs forever inside this one. The validator only reads a file of our own build tree: run it directly.
     cmd = res[k:]
     if cmd[:1] == [b"--"]: cmd = cmd[1:]
-    if cmd and cmd[0].endswith(b"flatpak-validate-icon"):
+    if cmd and cmd[0] in VALIDATOR_PATHS:
         os.execv(cmd[0], cmd)
     os.execv("/usr/bin/bwrap", [b"bwrap"] + res)
 

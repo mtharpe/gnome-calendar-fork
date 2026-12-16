@@ -96,9 +96,12 @@ parse_resource (GcalConferenceTeams *self, TeamsCall *call, GcalConferenceHttpRe
   const char *bytes = g_bytes_get_data (body, &size);
   g_autoptr (JsonParser) parser = json_parser_new ();
   g_autoptr (GUri) uri = NULL;
-  if (!json_parser_load_from_data (parser, bytes, size, NULL) || !JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+  if (!json_parser_load_from_data (parser, bytes, size, NULL))
     goto invalid;
-  JsonObject *object = json_node_get_object (json_parser_get_root (parser));
+  JsonNode *root = json_parser_get_root (parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT (root))
+    goto invalid;
+  JsonObject *object = json_node_get_object (root);
   const char *id = json_string (object, "id");
   const char *join = json_string (object, "joinWebUrl");
   JsonObject *user = json_object (json_object (json_object (json_object (object, "participants"), "organizer"), "identity"), "user");

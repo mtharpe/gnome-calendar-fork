@@ -85,6 +85,9 @@ gboolean             gcal_range_tree_has_entries_at_range        (GcalRangeTree 
 guint64              gcal_range_tree_count_entries_at_range      (GcalRangeTree      *self,
                                                                   GcalRange          *range);
 
+/* Internal: for tests. */
+gboolean             gcal_range_tree_check_invariants            (GcalRangeTree      *self);
+
 void                 gcal_range_tree_print                       (GcalRangeTree      *self);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GcalRangeTree, gcal_range_tree_unref)

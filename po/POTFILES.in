@@ -2,6 +2,7 @@
 # Please keep this file sorted alphabetically.
 data/org.gnome.Calendar.desktop.in.in
 data/org.gnome.calendar.gschema.xml.in
+src/appdata/fork.metainfo.xml.in.in
 src/appdata/org.gnome.Calendar.metainfo.xml.in.in
 src/conferencing/gcal-conference-types.c
 src/conferencing/gcal-conference-web-flow.c
@@ -57,6 +58,8 @@ src/gui/gcal-calendar-navigation-button.c
 src/gui/gcal-event-popover.blp
 src/gui/gcal-event-popover.c
 src/gui/gcal-event-widget.c
+src/gui/gcal-inbox-button.blp
+src/gui/gcal-inbox-button.c
 src/gui/gcal-meeting-row.blp
 src/gui/gcal-meeting-row.c
 src/gui/gcal-quick-add-popover.blp

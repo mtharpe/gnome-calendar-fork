@@ -40,7 +40,14 @@ gcal_conference_event_validate_join_uri (const char *provider, const char *text)
       g_autoptr (GHashTable) parameters = query
         ? g_uri_parse_params (query, -1, "&", G_URI_PARAMS_CASE_INSENSITIVE, NULL) : NULL;
 
-      if (query && (!parameters || g_hash_table_contains (parameters, "zak")))
+      if (g_uri_get_fragment (uri) != NULL)
+        return FALSE;
+      if (query && (!parameters ||
+                    g_hash_table_contains (parameters, "zak") ||
+                    g_hash_table_contains (parameters, "host_key") ||
+                    g_hash_table_contains (parameters, "hostkey") ||
+                    g_hash_table_contains (parameters, "start_url") ||
+                    g_hash_table_contains (parameters, "starturl")))
         return FALSE;
       return (host_matches (host, "zoom.us") || host_matches (host, "zoom.com")) &&
              g_str_has_prefix (path, "/j/");
@@ -114,7 +121,13 @@ read_managed_block (const char *description, ManagedBlock *block)
   for (const char *line = description; line; )
     {
       for (guint i = 0; i < G_N_ELEMENTS (providers); i++)
-        if (g_str_has_prefix (line, join_heading (providers[i]))) headings++;
+        {
+          const char *heading = join_heading (providers[i]);
+          gsize len = strlen (heading);
+          if (g_str_has_prefix (line, heading) &&
+              (line[len] == '\0' || line[len] == '\n' || line[len] == '\r'))
+            headings++;
+        }
       const char *newline = strchr (line, '\n');
       line = newline ? newline + 1 : NULL;
     }
@@ -388,13 +401,35 @@ gcal_conference_event_prepare_replacement (GcalEvent *event, const char *uri, GE
       if (!provider || !gcal_conference_event_remove (event, &resource, error)) return FALSE;
     }
 #ifdef HAVE_ICAL_CONFERENCE
-  icalcomponent *component = native_component (event);
-  icalproperty *property;
-  while ((property = icalcomponent_get_first_property (component, ICAL_CONFERENCE_PROPERTY)))
-    {
-      icalcomponent_remove_property (component, property);
-      icalproperty_free (property);
-    }
+  {
+    icalcomponent *component = native_component (event);
+    icalproperty *property;
+    while ((property = icalcomponent_get_first_property (component, ICAL_CONFERENCE_PROPERTY)))
+      {
+        icalcomponent_remove_property (component, property);
+        icalproperty_free (property);
+      }
+  }
 #endif
+  if (uri)
+    {
+      icalcomponent *component = i_cal_object_get_native (I_CAL_OBJECT (e_cal_component_get_icalcomponent (gcal_event_get_component (event))));
+      icalproperty *p = icalcomponent_get_first_property (component, ICAL_X_PROPERTY);
+      while (p)
+        {
+          icalproperty *next = icalcomponent_get_next_property (component, ICAL_X_PROPERTY);
+          const char *name = icalproperty_get_x_name (p);
+          const char *val = icalproperty_get_x (p);
+          if (!val)
+            val = icalproperty_get_value_as_string (p);
+          if (name && g_ascii_strcasecmp (name, "X-GOOGLE-CONFERENCE") == 0 &&
+              g_strcmp0 (val, uri) == 0)
+            {
+              icalcomponent_remove_property (component, p);
+              icalproperty_free (p);
+            }
+          p = next;
+        }
+    }
   return TRUE;
 }

@@ -1,9 +1,9 @@
 # Debugging Sprite
 
-Policy (user decision 2026-11-29): GitHub Actions (`.github/workflows/tests.yml` and
-`release.yml`) is the official check. This Fly.io Sprite is for debugging and quick
-rebuilds; nothing builds or tests on the development machine. A ticket counts as
-verified when the Tests run on its pushed branch passes.
+Policy (user decision 2026-11-29): CircleCI (`.circleci/config.yml`) is the
+official check. This Fly.io Sprite is for debugging and quick rebuilds; nothing
+builds or tests on the development machine. A ticket counts as verified when the
+CircleCI pipeline on its pushed branch passes.
 
 The Sprite is `gnome-calendar` (override with `SPRITE_NAME`) in the Fly.io organisation
 named by `SPRITE_ORG`, which has no default: the repository names no organisation. Keep its
@@ -32,7 +32,14 @@ tools/sprite/sprite.sh run [--keep] [development|public|private]   # build + tes
 tools/sprite/sprite.sh release [--force]              # give the lease back
 tools/sprite/sprite.sh status                         # who holds the lease, which commit is on the Sprite
 tools/sprite/sprite.sh fetch /srv/logs/<file>
+tools/sprite/sprite.sh checkpoint "<comment>"          # snapshot the Sprite
 ```
+
+Take a checkpoint with a comment before dependency upgrades or bulk refactors, and after a
+milestone. Never restore a checkpoint (or destroy the Sprite) without the owner's
+confirmation: a restore throws away everything on the Sprite since, including another
+agent's lease and sent tree. The helper only creates checkpoints; restoring stays a manual,
+owner-confirmed step.
 
 ## One user at a time (the lease)
 
@@ -71,8 +78,10 @@ takes a lease on the Sprite, held through `run`:
 
 `run` is `./build.sh` with the same test judging as CI (`tools/ci/check-test-results.py`,
 `known-failures.txt`, `min-tests.txt`); a good result ends with
-`72 tests: 65 ok, 5 known failures, 0 new failures, 2 skipped` (the flaky
-`date-time-chooser` may pass, making it 66 and 4). `private` (alias `release`) builds the owner's `org.gnome.Calendar` drop-in: this Sprite is
+a summary line of the form `N tests: ... ok, ... known failures, 0 new failures, ... skipped`.
+The counts change as tests are added: the floor is `tools/ci/min-tests.txt`, the known
+failures are in `tools/ci/known-failures.txt`, and neither is repeated here (a flaky test may
+move between ok and known failures). `private` (alias `release`) builds the owner's `org.gnome.Calendar` drop-in: this Sprite is
 the only place it is built, since CI refuses it (#73, docs/development/app-ids.md). A release run writes
 `calendar.flatpak`, `gnome-calendar-custom.tar.xz` and `install.sh` under
 `/srv/src/gnome-calendar/dist/`. Cold builds take 3 to 5 minutes, warm ones about the same.

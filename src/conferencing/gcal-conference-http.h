@@ -1,8 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "gcal-conference-types.h"
+#include <libsoup/soup.h>
 
 G_BEGIN_DECLS
+
+/* Bounds on the response headers Calendar retains, so a hostile peer cannot
+ * exhaust memory with a very numerous or oversized header set. */
+#define GCAL_CONFERENCE_HTTP_MAX_HEADERS 128
+#define GCAL_CONFERENCE_HTTP_MAX_HEADER_BYTES (64 * 1024)
 
 typedef struct _GcalConferenceHttpRequest GcalConferenceHttpRequest;
 typedef struct _GcalConferenceHttpResponse GcalConferenceHttpResponse;
@@ -29,6 +35,11 @@ const char *gcal_conference_http_response_get_header (const GcalConferenceHttpRe
 GBytes *gcal_conference_http_response_get_body (const GcalConferenceHttpResponse *);
 gboolean gcal_conference_http_response_check (const GcalConferenceHttpResponse *, GError **);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GcalConferenceHttpResponse, gcal_conference_http_response_free)
+
+/* Copies @headers into a new lowercase-name -> value table, or returns NULL
+ * with G_IO_ERROR_INVALID_DATA when either limit above is exceeded. Bytes
+ * count strlen (name) + strlen (value). */
+GHashTable *gcal_conference_http_collect_headers (SoupMessageHeaders *headers, GError **error);
 
 #define GCAL_TYPE_CONFERENCE_HTTP (gcal_conference_http_get_type ())
 G_DECLARE_DERIVABLE_TYPE (GcalConferenceHttp, gcal_conference_http, GCAL, CONFERENCE_HTTP, GObject)

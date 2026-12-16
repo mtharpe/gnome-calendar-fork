@@ -6,8 +6,8 @@ import pathlib
 import re
 import sys
 
-CALL = re.compile(r"(?<![A-Za-z0-9_])(_|N_|C_)\s*\(")
-BLUEPRINT_CALL = re.compile(r"(?<![A-Za-z0-9_])_\s*\(")
+CALL = re.compile(r"(?<![A-Za-z0-9_])(_|N_|C_|NC_|Q_|ngettext|g_dngettext|g_dpgettext2)\s*\(")
+BLUEPRINT_CALL = re.compile(r"(?<![A-Za-z0-9_])(_|C_)\s*\(")
 
 
 def main(root: str) -> int:
@@ -18,14 +18,25 @@ def main(root: str) -> int:
         if line.strip() and not line.lstrip().startswith("#")
     }
 
+    nonexistent = [entry for entry in sorted(listed) if not (root / entry).is_file()]
+
     missing = []
     for path in sorted((root / "src").rglob("*")):
-        if path.suffix not in (".c", ".blp"):
+        if path.suffix not in (".c", ".h", ".blp"):
             continue
-        pattern = CALL if path.suffix == ".c" else BLUEPRINT_CALL
+        pattern = BLUEPRINT_CALL if path.suffix == ".blp" else CALL
         relative = str(path.relative_to(root))
         if pattern.search(path.read_text(errors="ignore")) and relative not in listed:
             missing.append(relative)
+
+    failed = False
+    if nonexistent:
+        sys.stderr.write(
+            "Entries in po/POTFILES.in not found on disk:\n"
+            + "\n".join(nonexistent)
+            + "\n"
+        )
+        failed = True
 
     if missing:
         sys.stderr.write(
@@ -33,9 +44,9 @@ def main(root: str) -> int:
             + "\n".join(missing)
             + "\n"
         )
-        return 1
+        failed = True
 
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

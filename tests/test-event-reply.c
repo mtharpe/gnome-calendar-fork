@@ -35,6 +35,17 @@ static const gchar * const stranger[] = { "nobody@work.example", NULL };
   "ATTENDEE;PARTSTAT=TENTATIVE;RSVP=TRUE:mailto:other@work.example\r\n" \
   "END:VEVENT\r\n"
 
+/* The future half of a series split from INVITE(): its own UID, starting where
+ * the past series ended, with the same organizer and attendees. */
+#define FUTURE_INVITE(extra) \
+  "BEGIN:VEVENT\r\nUID:invite-future@example.org\r\nDTSTAMP:20261101T000000Z\r\n" \
+  "DTSTART:20261116T120000Z\r\nDTEND:20261116T130000Z\r\nSUMMARY:Planning\r\nSEQUENCE:0\r\n" \
+  extra \
+  "ORGANIZER;CN=Boss:mailto:boss@work.example\r\n" \
+  "ATTENDEE;PARTSTAT=ACCEPTED:mailto:boss@work.example\r\n" \
+  "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:MAILTO:Me@Work.Example\r\n" \
+  "END:VEVENT\r\n"
+
 typedef struct
 {
   GcalManager *manager;
@@ -293,6 +304,108 @@ all_partially_saved (Fixture *f, gconstpointer data)
   g_assert_cmpint (partstat_of (stored (f, "invite@example.org|"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_DECLINED);
 }
 
+/* After a "this and future" split the two halves are separate series. A reply
+ * to every meeting of one half writes that half only. */
+static void
+split_series_reply_all_stays_in_its_half (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GcalEvent) past = stored_event (f, INVITE ("RRULE:FREQ=WEEKLY;UNTIL=20261109T120000Z\r\nEXDATE:20261102T120000Z\r\n"));
+  g_autoptr (GcalEvent) future = stored_event (f, FUTURE_INVITE ("RRULE:FREQ=WEEKLY;COUNT=3\r\nRDATE:20261201T120000Z\r\n"));
+  g_autoptr (GcalEvent) occurrence = occurrence_of (f, past, "20261109T120000Z", "20261109T130000Z");
+  g_autoptr (GError) error = NULL;
+
+  g_assert_true (reply (f, occurrence, me, GCAL_EVENT_ATTENDEE_PART_DECLINED, GCAL_REPLY_SCOPE_ALL, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  g_assert_cmpuint (g_hash_table_size (f->backend->events), ==, 2);
+  g_assert_cmpint (partstat_of (stored (f, "invite@example.org|"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_DECLINED);
+  g_assert_cmpint (partstat_of (stored (f, "invite-future@example.org|"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_NEEDSACTION);
+  /* Neither half's recurrence data is touched by a reply. */
+  ICalComponent *past_ical = e_cal_component_get_icalcomponent (stored (f, "invite@example.org|"));
+  g_assert_cmpint (i_cal_component_count_properties (past_ical, I_CAL_EXDATE_PROPERTY), ==, 1);
+  g_assert_cmpint (i_cal_component_count_properties (past_ical, I_CAL_RRULE_PROPERTY), ==, 1);
+  ICalComponent *future_ical = e_cal_component_get_icalcomponent (stored (f, "invite-future@example.org|"));
+  g_assert_cmpint (i_cal_component_count_properties (future_ical, I_CAL_RDATE_PROPERTY), ==, 1);
+  g_assert_cmpint (e_cal_component_get_sequence (stored (f, "invite-future@example.org|")), ==, 0);
+}
+
+/* One meeting of the future half, then every meeting of it: the override made
+ * by the first reply follows the second, and the past half never changes. */
+static void
+split_series_reply_one_then_all (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GcalEvent) past = stored_event (f, INVITE ("RRULE:FREQ=WEEKLY;UNTIL=20261109T120000Z\r\n"));
+  g_autoptr (GcalEvent) future = stored_event (f, FUTURE_INVITE ("RRULE:FREQ=WEEKLY;COUNT=4\r\nEXDATE:20261130T120000Z\r\n"));
+  g_autoptr (GcalEvent) second = occurrence_of (f, future, "20261123T120000Z", "20261123T130000Z");
+  g_autoptr (GError) error = NULL;
+
+  g_assert_true (reply (f, second, me, GCAL_EVENT_ATTENDEE_PART_TENTATIVE, GCAL_REPLY_SCOPE_THIS, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  g_assert_cmpint (f->backend->last_mod, ==, GCAL_RECURRENCE_MOD_THIS_ONLY);
+  g_assert_cmpint (partstat_of (stored (f, "invite-future@example.org|20261123T120000Z"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_TENTATIVE);
+  g_assert_cmpint (partstat_of (stored (f, "invite-future@example.org|"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_NEEDSACTION);
+
+  f->backend->writes = 0;
+  g_assert_true (reply (f, future, me, GCAL_EVENT_ATTENDEE_PART_ACCEPTED, GCAL_REPLY_SCOPE_ALL, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (f->backend->writes, ==, 2);
+  g_assert_cmpuint (g_hash_table_size (f->backend->events), ==, 3);
+  g_assert_cmpint (partstat_of (stored (f, "invite-future@example.org|"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_ACCEPTED);
+  g_assert_cmpint (partstat_of (stored (f, "invite-future@example.org|20261123T120000Z"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_ACCEPTED);
+  g_assert_cmpint (i_cal_component_count_properties (e_cal_component_get_icalcomponent (stored (f, "invite-future@example.org|")),
+                                                     I_CAL_EXDATE_PROPERTY), ==, 1);
+  g_assert_cmpint (partstat_of (stored (f, "invite@example.org|"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_NEEDSACTION);
+}
+
+/* A very long attendee list: only the user's own entry changes, and the reply
+ * is still one write. */
+static void
+oversized_attendee_list_changes_only_the_user (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GString) ics = g_string_new ("BEGIN:VEVENT\r\nUID:invite@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+                                          "DTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nSUMMARY:Planning\r\n"
+                                          "ORGANIZER;CN=Boss:mailto:boss@work.example\r\n"
+                                          "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@work.example\r\n");
+  const guint guests = 3000;
+  for (guint i = 0; i < guests; i++)
+    g_string_append_printf (ics, "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bulk%u@example.org\r\n", i);
+  g_string_append (ics, "END:VEVENT\r\n");
+  g_autoptr (GcalEvent) event = stored_event (f, ics->str);
+  g_autoptr (GError) error = NULL;
+
+  g_assert_true (reply (f, event, me, GCAL_EVENT_ATTENDEE_PART_ACCEPTED, GCAL_REPLY_SCOPE_THIS, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  ECalComponent *saved = stored (f, "invite@example.org|");
+  g_assert_cmpint (i_cal_component_count_properties (e_cal_component_get_icalcomponent (saved), I_CAL_ATTENDEE_PROPERTY), ==, guests + 1);
+  g_assert_cmpint (partstat_of (saved, "me@work.example", NULL), ==, I_CAL_PARTSTAT_ACCEPTED);
+  g_assert_cmpint (partstat_of (saved, "bulk0@example.org", NULL), ==, I_CAL_PARTSTAT_NEEDSACTION);
+  g_assert_cmpint (partstat_of (saved, "bulk2999@example.org", NULL), ==, I_CAL_PARTSTAT_NEEDSACTION);
+}
+
+/* An invitation whose attendee lines are damaged is not one the user can
+ * reply to: nothing is written. */
+static void
+damaged_attendee_lines_are_not_a_reply_target (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GcalEvent) event = stored_event (f,
+    "BEGIN:VEVENT\r\nUID:invite@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "DTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nSUMMARY:Planning\r\n"
+    "ORGANIZER:mailto:boss@work.example\r\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:\r\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:@work.example\r\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:someone-else@work.example\r\n"
+    "END:VEVENT\r\n");
+  g_autoptr (GError) error = NULL;
+
+  g_assert_cmpint (gcal_event_get_my_reply (event, me), ==, GCAL_EVENT_ATTENDEE_PART_NONE);
+  g_assert_false (gcal_event_can_reply (event, me));
+  g_assert_false (reply (f, event, me, GCAL_EVENT_ATTENDEE_PART_ACCEPTED, GCAL_REPLY_SCOPE_THIS, &error));
+  g_assert_error (error, GCAL_EVENT_REPLY_ERROR, GCAL_EVENT_REPLY_ERROR_NOT_SAVED);
+  g_assert_cmpuint (f->backend->writes, ==, 0);
+}
+
 static void
 not_attendee_refused (Fixture *f, gconstpointer data)
 {
@@ -434,10 +547,10 @@ shared_address_matcher (Fixture *f, gconstpointer data)
   g_assert_false (gcal_address_is_mine ("mailto:", me));
 }
 
-/* EWS and Microsoft 365 report create-messages but only send meeting
- * responses from receive_objects, so a save doesn't reply there. CalDAV
- * reports it only when the server schedules on save. Mode 0: the backend is
- * the calendar source's own; mode 1: the collection's. */
+/* EWS and Microsoft 365 deliver meeting responses via receive_objects
+ * (METHOD:REPLY), while CalDAV schedules on save (modify_object); all three
+ * require E_CAL_STATIC_CAPABILITY_CREATE_MESSAGES. Mode 0: backend is the
+ * calendar source's own; mode 1: the collection's. */
 static void
 create_messages_backends (Fixture *f, gconstpointer data)
 {
@@ -460,9 +573,34 @@ create_messages_backends (Fixture *f, gconstpointer data)
         "source", source, "parent-source", in_collection ? collection : NULL, NULL);
       g_assert_nonnull (gcal_calendar_get_client (calendar));
       creates_messages = TRUE;
-      g_assert_cmpint (gcal_calendar_can_deliver_replies (calendar), ==, i == 2);
+      g_assert_true (gcal_calendar_can_deliver_replies (calendar));
       creates_messages = FALSE;
       g_assert_false (gcal_calendar_can_deliver_replies (calendar));
+    }
+}
+
+static void
+ews_and_m365_use_receive_reply (Fixture *f, gconstpointer data)
+{
+  const char *backends[] = { "ews", "microsoft365", "caldav" };
+  for (guint i = 0; i < G_N_ELEMENTS (backends); i++)
+    {
+      g_autoptr (ESource) collection = e_source_new_with_uid ("collection", NULL, NULL);
+      g_autoptr (ESource) source = e_source_new_with_uid ("source", NULL, NULL);
+      g_autoptr (ECalComponent) component = e_cal_component_new_from_string (INVITE (""));
+      g_autoptr (GError) error = NULL;
+
+      e_source_backend_set_backend_name (e_source_get_extension (collection, E_SOURCE_EXTENSION_COLLECTION), backends[i]);
+      e_source_set_parent (source, "collection");
+      g_autoptr (GcalCalendar) calendar = g_initable_new (GCAL_TYPE_STUB_CALENDAR, NULL, NULL,
+        "source", source, "parent-source", collection, NULL);
+      g_autoptr (GcalEvent) event = gcal_event_new (calendar, component, NULL);
+
+      series_backend_put (f->backend, component);
+      g_assert_true (reply (f, event, me, GCAL_EVENT_ATTENDEE_PART_ACCEPTED, GCAL_REPLY_SCOPE_THIS, &error));
+      g_assert_no_error (error);
+      g_assert_cmpint (f->backend->last_kind, ==,
+                       i < 2 ? GCAL_CALENDAR_WRITE_RECEIVE_REPLY : GCAL_CALENDAR_WRITE_UPDATE);
     }
 }
 
@@ -490,6 +628,76 @@ pending_rsvp_is_answered (Fixture *f, gconstpointer data)
   g_assert_false (rsvp);
 }
 
+static void
+recurring_all_skips_cancelled_exception (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GcalEvent) master = stored_event (f, INVITE ("RRULE:FREQ=WEEKLY;COUNT=4\r\n"));
+  g_autoptr (ECalComponent) cancelled = e_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:invite@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "RECURRENCE-ID:20261109T120000Z\r\nDTSTART:20261109T120000Z\r\nDTEND:20261109T130000Z\r\n"
+    "SUMMARY:Planning\r\nSTATUS:CANCELLED\r\n"
+    "ORGANIZER;CN=Boss:mailto:boss@work.example\r\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@work.example\r\n"
+    "END:VEVENT\r\n");
+  g_autoptr (GcalEvent) occurrence = occurrence_of (f, master, "20261116T120000Z", "20261116T130000Z");
+  g_autoptr (GError) error = NULL;
+
+  series_backend_put (f->backend, cancelled);
+  g_assert_true (reply (f, occurrence, me, GCAL_EVENT_ATTENDEE_PART_ACCEPTED, GCAL_REPLY_SCOPE_ALL, &error));
+  g_assert_no_error (error);
+  /* Only the master is written; the cancelled detached exception is skipped. */
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  g_assert_cmpint (partstat_of (stored (f, "invite@example.org|"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_ACCEPTED);
+  g_assert_cmpint (partstat_of (stored (f, "invite@example.org|20261109T120000Z"), "me@work.example", NULL), ==, I_CAL_PARTSTAT_NEEDSACTION);
+}
+
+/* An organizer's single-occurrence invitation: the calendar stores only the
+ * detached occurrence, with no master to write. "All events" answers every
+ * occurrence the calendar holds, which is the one stored. */
+static void
+series_all_without_master (Fixture *f, gconstpointer data)
+{
+  g_autoptr (ECalComponent) detached = e_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:office-hours@example.org\r\nDTSTAMP:20261101T000000Z\r\n"
+    "RECURRENCE-ID:20261102T120000Z\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\n"
+    "SUMMARY:Office hours\r\n"
+    "ORGANIZER;CN=Host:mailto:host@work.example\r\n"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@work.example\r\n"
+    "END:VEVENT\r\n");
+  g_autoptr (GcalEvent) occurrence = gcal_event_new (f->calendar, detached, NULL);
+  g_autoptr (GError) error = NULL;
+
+  series_backend_put (f->backend, detached);
+
+  g_assert_true (reply (f, occurrence, me, GCAL_EVENT_ATTENDEE_PART_DECLINED, GCAL_REPLY_SCOPE_ALL, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  g_assert_cmpint (f->backend->last_mod, ==, GCAL_RECURRENCE_MOD_THIS_ONLY);
+  g_assert_cmpint (partstat_of (stored (f, "office-hours@example.org|20261102T120000Z"), "me@work.example", NULL),
+                   ==, I_CAL_PARTSTAT_DECLINED);
+}
+
+static void
+reply_holds_default_application (Fixture *f, gconstpointer data)
+{
+  g_autoptr (GApplication) app = g_application_new (NULL, G_APPLICATION_NON_UNIQUE);
+  g_autoptr (GcalEvent) event = stored_event (f, INVITE (""));
+  g_autoptr (GError) error = NULL;
+  gpointer weak_app = app;
+
+  g_object_add_weak_pointer (G_OBJECT (app), &weak_app);
+  g_application_set_default (app);
+
+  g_assert_true (reply (f, event, me, GCAL_EVENT_ATTENDEE_PART_ACCEPTED, GCAL_REPLY_SCOPE_THIS, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (f->backend->writes, ==, 1);
+  g_assert_nonnull (g_object_get_data (G_OBJECT (app), "gcal-operation-lifetime"));
+
+  g_application_set_default (NULL);
+  g_clear_object (&app);
+  g_assert_null (weak_app);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -500,6 +708,13 @@ main (int argc, char **argv)
   g_test_add ("/event-reply/pending-rsvp-is-answered", Fixture, NULL, setup, pending_rsvp_is_answered, teardown);
   g_test_add ("/event-reply/recurring-this", Fixture, NULL, setup, recurring_this, teardown);
   g_test_add ("/event-reply/recurring-all", Fixture, NULL, setup, recurring_all, teardown);
+  g_test_add ("/event-reply/recurring-all-skips-cancelled-exception", Fixture, NULL, setup, recurring_all_skips_cancelled_exception, teardown);
+  g_test_add ("/event-reply/series-all-without-master", Fixture, NULL, setup, series_all_without_master, teardown);
+  g_test_add ("/event-reply/holds-default-application", Fixture, NULL, setup, reply_holds_default_application, teardown);
+  g_test_add ("/event-reply/split-series-all-stays-in-its-half", Fixture, NULL, setup, split_series_reply_all_stays_in_its_half, teardown);
+  g_test_add ("/event-reply/split-series-one-then-all", Fixture, NULL, setup, split_series_reply_one_then_all, teardown);
+  g_test_add ("/event-reply/oversized-attendee-list", Fixture, NULL, setup, oversized_attendee_list_changes_only_the_user, teardown);
+  g_test_add ("/event-reply/damaged-attendee-lines", Fixture, NULL, setup, damaged_attendee_lines_are_not_a_reply_target, teardown);
   g_test_add ("/event-reply/unconfirmed-is-failure", Fixture, NULL, setup, unconfirmed_is_failure, teardown);
   g_test_add ("/event-reply/all-stops-at-first-failure", Fixture, NULL, setup, all_stops_at_first_failure, teardown);
   g_test_add ("/event-reply/not-attendee-refused", Fixture, NULL, setup, not_attendee_refused, teardown);
@@ -507,6 +722,7 @@ main (int argc, char **argv)
   g_test_add ("/event-reply/all-partially-saved", Fixture, NULL, setup, all_partially_saved, teardown);
   g_test_add ("/event-reply/create-messages-backends", Fixture, GINT_TO_POINTER (FALSE), setup, create_messages_backends, teardown);
   g_test_add ("/event-reply/create-messages-collection-backends", Fixture, GINT_TO_POINTER (TRUE), setup, create_messages_backends, teardown);
+  g_test_add ("/event-reply/ews-and-m365-use-receive-reply", Fixture, NULL, setup, ews_and_m365_use_receive_reply, teardown);
   g_test_add ("/event-reply/google-collection-delivers", Fixture, NULL, setup, google_collection_delivers, teardown);
   g_test_add ("/event-reply/google-auto-schedule-off", Fixture, NULL, setup, google_auto_schedule_off, teardown);
   g_test_add ("/event-reply/google-own-calendar-only", Fixture, NULL, setup, google_own_calendar_only, teardown);

@@ -69,8 +69,12 @@ endif
 fork_repository_url = 'https://github.com/mtharpe/gnome-calendar-fork'
 if upstream_identity
   weather_contact_info = 'https://gitlab.gnome.org/GNOME/gnome-calendar/-/raw/master/gnome-calendar.doap'
+  package_bugreport = 'http://bugzilla.gnome.org/enter_bug.cgi?product=' + meson.project_name()
+  package_url = 'https://apps.gnome.org/Calendar/'
 else
   weather_contact_info = fork_repository_url
+  package_bugreport = fork_repository_url + '/issues'
+  package_url = fork_repository_url
 endif
 # GApplication's object path for the id; the Shell search provider lives below it.
 application_object_path = '/' + application_id.replace('.', '/').replace('-', '_')
@@ -86,8 +90,6 @@ cc = meson.get_compiler('c')
 
 config_h = configuration_data()
 
-package_bugreport = 'http://bugzilla.gnome.org/enter_bug.cgi?product=' + meson.project_name()
-
 # release tag for the about dialog and metainfo release infos
 if development_release
   release_tag = calendar_version.replace('.', '~')
@@ -102,7 +104,7 @@ set_defines = [
   ['PACKAGE_NAME', meson.project_name()],
   ['PACKAGE_STRING', '@0@ @1@'.format(meson.project_name(), calendar_version)],
   ['PACKAGE_TARNAME', meson.project_name()],
-  ['PACKAGE_URL', 'https://apps.gnome.org/Calendar/'],
+  ['PACKAGE_URL', package_url],
   ['MAJOR_VERSION', calendar_major_version],
   ['RELEASE_TAG', release_tag],
   ['PACKAGE_VERSION', calendar_version + rev],

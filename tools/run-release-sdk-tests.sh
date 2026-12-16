@@ -4,7 +4,7 @@
 # code only, so the application library is checked as it ships (except the few
 # sources conference-split-store compiles into its own test program).
 # Uses the dependencies of the last `bash build.sh` in the SDK of wherever it runs:
-# the GitHub Actions job, the debugging Sprite (tools/sprite) or a container.
+# the CircleCI job, the debugging Sprite (tools/sprite) or a container.
 # Usage: sh tools/run-release-sdk-tests.sh [meson test arguments, e.g. suite names]
 set -eu
 if [ -z "${CALENDAR_CI:-}" ] && [ ! -e /run/.containerenv ] && [ ! -e /.dockerenv ]; then

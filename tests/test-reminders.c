@@ -1,5 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <libecal/libecal.h>
+
+static gint mock_client_online = 0;
+
+static gboolean
+test_client_is_online (EClient *client)
+{
+  return g_atomic_int_get (&mock_client_online) != 0;
+}
+
+#define e_client_is_online(client) test_client_is_online (client)
 #include "utils/gcal-reminders.c"
+#undef e_client_is_online
 
 static guint sent, withdrawn, dismissed, snoozed;
 static ICalParameterPartstat current_status;
@@ -101,7 +113,7 @@ __wrap_gcal_reminder_lookup_current (ECalClient *client, ICalComponent *event, I
 {
   g_atomic_int_inc (&lookups);
   if (offline_during_lookup)
-    g_object_set (client, "online", FALSE, NULL);
+    g_atomic_int_set (&mock_client_online, 0);
   if (lookup_failure)
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "Offline");
@@ -231,18 +243,27 @@ withdraw_scope (gconstpointer opaque)
       g_hash_table_insert (self->shown, reminder_key (records[i]), e_reminder_data_copy (records[i]));
       saved_snoozed = g_slist_append (saved_snoozed, records[i]);
     }
-  gcal_reminders_withdraw_event (app, "source", "test@example.org", "20261105T100000Z", series);
+  gcal_reminders_withdraw_event (app, "source", "test@example.org", "20261105T100000Z", 0,
+                                 series ? GCAL_RECURRENCE_MOD_ALL : GCAL_RECURRENCE_MOD_THIS_ONLY);
   g_assert_cmpuint (g_hash_table_size (self->shown), ==, series ? 1 : 2);
   g_assert_cmpuint (dismissed, ==, series ? 2 : 1);
   g_slist_free_full (saved_snoozed, e_reminder_data_free);
   saved_snoozed = NULL;
 }
 
-static gboolean
-end_wait (gpointer data)
+static void
+wait_for_checks_idle (GcalReminders *self)
 {
-  g_main_loop_quit (data);
-  return G_SOURCE_REMOVE;
+  gint64 deadline = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
+
+  while (g_hash_table_size (self->checking) > 0 && g_get_monotonic_time () < deadline)
+    {
+      g_main_context_iteration (NULL, FALSE);
+      g_usleep (1000);
+    }
+  g_assert_cmpuint (g_hash_table_size (self->checking), ==, 0);
+  while (g_main_context_iteration (NULL, FALSE))
+    ;
 }
 
 static void
@@ -258,10 +279,8 @@ ended_past (void)
   EReminderData *rd = reminder ("source", "20261105T100000Z");
   e_cal_component_alarm_instance_set_occur_end (e_reminder_data_get_instance (rd), 1);
   saved_past = g_slist_append (NULL, rd);
-  recheck_saved_cb (self);
-  g_autoptr (GMainLoop) loop = g_main_loop_new (NULL, FALSE);
-  g_timeout_add (1000, end_wait, loop);
-  g_main_loop_run (loop);
+  recheck_saved (self);
+  wait_for_checks_idle (self);
   g_assert_cmpuint (dismissed, ==, 1);
   g_assert_cmpuint (sent, ==, 0);
   g_slist_free_full (saved_past, e_reminder_data_free);
@@ -282,18 +301,19 @@ enum
 /* Lets the checks a refresh queued finish: each makes one lookup in a worker
  * thread, then reports back on this main context. */
 static void
-wait_for_lookups (guint expected)
+wait_for_lookups (GcalReminders *self, guint expected)
 {
   gint64 deadline = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
-  while ((guint) g_atomic_int_get (&lookups) < expected && g_get_monotonic_time () < deadline)
+  while (((guint) g_atomic_int_get (&lookups) < expected || g_hash_table_size (self->checking) > 0) &&
+         g_get_monotonic_time () < deadline)
     {
       g_main_context_iteration (NULL, FALSE);
       g_usleep (1000);
     }
   g_assert_cmpuint ((guint) g_atomic_int_get (&lookups), ==, expected);
-  g_autoptr (GMainLoop) loop = g_main_loop_new (NULL, FALSE);
-  g_timeout_add (200, end_wait, loop);
-  g_main_loop_run (loop);
+  g_assert_cmpuint (g_hash_table_size (self->checking), ==, 0);
+  while (g_main_context_iteration (NULL, FALSE))
+    ;
 }
 
 static void
@@ -315,7 +335,7 @@ refresh_after_server_miss (gconstpointer opaque)
   account = "me@example.org";
   lookup_absent = TRUE;
   offline_during_lookup = scenario == MISS_ENDED_WENT_OFFLINE;
-  g_object_set (test_client, "online", scenario != MISS_ENDED_OFFLINE, NULL);
+  g_atomic_int_set (&mock_client_online, scenario != MISS_ENDED_OFFLINE ? 1 : 0);
   /* The meeting is on until an hour from now, or ended a minute ago. */
   e_cal_component_alarm_instance_set_occur_start (instance, scenario == MISS_UPCOMING_ONLINE ? now - 60 : now - 3600);
   e_cal_component_alarm_instance_set_occur_end (instance, scenario == MISS_UPCOMING_ONLINE ? now + 3600 : now - 60);
@@ -324,12 +344,12 @@ refresh_after_server_miss (gconstpointer opaque)
 
   /* Never dropped while the meeting may still be on; once it is over, a miss
    * while online throughout ends the checks and takes the notification down.
-   * Each refresh checks it twice: as a past reminder and as a shown one. */
-  recheck_saved_cb (self);
-  wait_for_lookups (2);
+   * Each refresh deduplicates shown against past and checks it once. */
+  recheck_saved (self);
+  wait_for_lookups (self, 1);
   g_assert_cmpuint (dismissed, ==, dropped ? 1 : 0);
-  recheck_saved_cb (self);
-  wait_for_lookups (dropped ? 2 : 4);
+  recheck_saved (self);
+  wait_for_lookups (self, dropped ? 1 : 2);
 
   g_assert_cmpuint (sent, ==, 0);
   g_assert_cmpuint (dismissed, ==, dropped ? 1 : 0);
@@ -340,7 +360,7 @@ refresh_after_server_miss (gconstpointer opaque)
   g_slist_free_full (saved_past, e_reminder_data_free);
   saved_past = NULL;
   lookup_absent = offline_during_lookup = FALSE;
-  g_object_set (test_client, "online", FALSE, NULL);
+  g_atomic_int_set (&mock_client_online, 0);
 }
 
 static void
@@ -605,14 +625,6 @@ typedef enum
   DISMISSED_CHANGED,     /* #16 R18: ... then the override's reminder is changed: it is no copy any more */
 } FixedCopyTiming;
 
-static void
-spin (guint ms)
-{
-  g_autoptr (GMainLoop) loop = g_main_loop_new (NULL, FALSE);
-  g_timeout_add (ms, end_wait, loop);
-  g_main_loop_run (loop);
-}
-
 static gchar *
 ics_time (gint64 time)
 {
@@ -788,7 +800,7 @@ fixed_copy_after_trigger (gconstpointer opaque)
         recorded = g_strv_length (entries);
         /* As the watcher signals after the dismissal, the copy still snoozed. */
         on_changed_cb (NULL, self);
-        spin (300);
+        wait_for_checks_idle (self);
         /* The snooze fires: the watcher moves the copy back to its past list. */
         EReminderData *woken = saved_snoozed->data;
         saved_snoozed = g_slist_delete_link (saved_snoozed, saved_snoozed);
@@ -807,13 +819,11 @@ fixed_copy_after_trigger (gconstpointer opaque)
         g_assert_cmpuint (sent, ==, 1);
         on_snooze_action (NULL, parameter, self);
         g_assert_cmpuint (snoozed, ==, 1);
-        recheck_saved_cb (self);
+        recheck_saved (self);
       }
       break;
     }
-  g_autoptr (GMainLoop) loop = g_main_loop_new (NULL, FALSE);
-  g_timeout_add (1000, end_wait, loop);
-  g_main_loop_run (loop);
+  wait_for_checks_idle (self);
 
   gboolean dismissal = scenario >= SERIES_DISMISSED && scenario <= DISMISSED_CHANGED;
   /* Shown again after the dismissal: a reminder the user never dismissed. */
@@ -1055,11 +1065,11 @@ mute_change_signal_withdraws_shown (void)
 
   /* Change the setting itself so the "changed" signal does the work. */
   g_settings_set_strv (settings, "muted-notification-sources", muted_uids);
-  if (withdrawn == 0)
+  for (gint64 deadline = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
+       withdrawn == 0 && g_get_monotonic_time () < deadline;)
     {
-      g_autoptr (GMainLoop) loop = g_main_loop_new (NULL, FALSE);
-      g_timeout_add (1000, end_wait, loop);
-      g_main_loop_run (loop);
+      g_main_context_iteration (NULL, FALSE);
+      g_usleep (1000);
     }
 
   g_assert_cmpuint (withdrawn, ==, 1);
@@ -1071,6 +1081,278 @@ mute_change_signal_withdraws_shown (void)
   g_settings_set_strv (settings, "muted-notification-sources", NULL);
   g_slist_free_full (saved_past, e_reminder_data_free);
   saved_past = NULL;
+}
+
+static void
+describe_when_negative_rounding (void)
+{
+  gint64 now = g_get_real_time () / G_USEC_PER_SEC;
+  EReminderData *rd = reminder ("source", NULL);
+  ECalComponentAlarmInstance *instance = e_reminder_data_get_instance (rd);
+
+  e_cal_component_alarm_instance_set_occur_start (instance, now - 45);
+  e_cal_component_alarm_instance_set_occur_end (instance, now + 3555);
+  g_autofree gchar *started_one = describe_when (rd);
+  g_assert_true (g_str_has_prefix (started_one, "Started 1 minute ago"));
+
+  e_cal_component_alarm_instance_set_occur_start (instance, now - 20);
+  g_autofree gchar *just_now = describe_when (rd);
+  g_assert_true (g_str_has_prefix (just_now, "Now"));
+
+  e_cal_component_alarm_instance_set_occur_start (instance, now + 45);
+  g_autofree gchar *in_one = describe_when (rd);
+  g_assert_true (g_str_has_prefix (in_one, "In 1 minute"));
+
+  e_reminder_data_free (rd);
+}
+
+static void
+withdraw_normalized_and_future (void)
+{
+  g_autoptr (GcalReminders) self = g_object_new (GCAL_TYPE_REMINDERS, NULL);
+  g_autoptr (GApplication) app = g_application_new ("org.example.WithdrawNormTest", G_APPLICATION_NON_UNIQUE);
+  self->application = app;
+  g_object_set_data (G_OBJECT (app), "gcal-reminders", self);
+  sent = withdrawn = dismissed = 0;
+
+  /* Zoned override at 2026-11-05 10:00 America/New_York == 2026-11-05T15:00:00Z. */
+  g_autoptr (ECalComponent) ny_comp = e_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:ny@example.org\r\nSUMMARY:NY Sync\r\n"
+    "RECURRENCE-ID;TZID=America/New_York:20261105T100000\r\n"
+    "DTSTART;TZID=America/New_York:20261105T100000\r\n"
+    "DTEND;TZID=America/New_York:20261105T110000\r\nEND:VEVENT\r\n");
+  ECalComponentAlarmInstance *ny_inst = e_cal_component_alarm_instance_new ("a1", 1793889900, 1793890800, 1793894400);
+  EReminderData *ny_rd = e_reminder_data_new ("source", ny_comp, ny_inst);
+  e_cal_component_alarm_instance_free (ny_inst);
+  g_hash_table_insert (self->shown, reminder_key (ny_rd), e_reminder_data_copy (ny_rd));
+  saved_past = g_slist_append (saved_past, ny_rd);
+
+  /* Withdrawing by equivalent UTC RECURRENCE-ID must match the zoned reminder. */
+  gcal_reminders_withdraw_event (app, "source", "ny@example.org", "20261105T150000Z", 0, GCAL_RECURRENCE_MOD_THIS_ONLY);
+  g_assert_cmpuint (g_hash_table_size (self->shown), ==, 0);
+  g_assert_cmpuint (dismissed, ==, 1);
+
+  /* THIS_AND_FUTURE removes occurrences at/after the cutoff and keeps earlier ones. */
+  EReminderData *early = reminder ("source", "20261104T100000Z");
+  EReminderData *at = reminder ("source", "20261105T100000Z");
+  EReminderData *late = reminder ("source", "20261112T100000Z");
+  e_cal_component_alarm_instance_set_occur_start (e_reminder_data_get_instance (early), 1793786400);
+  e_cal_component_alarm_instance_set_occur_start (e_reminder_data_get_instance (at), 1793872800);
+  e_cal_component_alarm_instance_set_occur_start (e_reminder_data_get_instance (late), 1794477600);
+  EReminderData *series_rds[] = { early, at, late };
+  for (guint i = 0; i < G_N_ELEMENTS (series_rds); i++)
+    {
+      g_hash_table_insert (self->shown, reminder_key (series_rds[i]), e_reminder_data_copy (series_rds[i]));
+      saved_past = g_slist_append (saved_past, series_rds[i]);
+    }
+  gcal_reminders_withdraw_event (app, "source", "test@example.org", "20261105T100000Z", 1793872800,
+                                 GCAL_RECURRENCE_MOD_THIS_AND_FUTURE);
+  g_autofree gchar *early_key = reminder_key (early);
+  g_assert_cmpuint (g_hash_table_size (self->shown), ==, 1);
+  g_assert_true (g_hash_table_contains (self->shown, early_key));
+  g_assert_cmpuint (dismissed, ==, 3);
+
+  g_slist_free_full (saved_past, e_reminder_data_free);
+  saved_past = NULL;
+}
+
+static void
+on_app_activate (GApplication *app,
+                 gpointer      user_data)
+{
+}
+
+static void
+on_open_event_activated (GSimpleAction *action,
+                         GVariant      *parameter,
+                         gpointer       user_data)
+{
+  gchar **out = user_data;
+  g_free (*out);
+  *out = g_variant_dup_string (parameter, NULL);
+}
+
+static void
+inflight_dedup_and_open_generated_rid (void)
+{
+  g_autoptr (GcalReminders) self = g_object_new (GCAL_TYPE_REMINDERS, NULL);
+  g_autoptr (GApplication) app = g_application_new (NULL, G_APPLICATION_NON_UNIQUE);
+  g_autofree gchar *opened_uuid = NULL;
+  EReminderData *rd = reminder ("source", NULL);
+
+  self->application = app;
+  g_atomic_int_set (&lookups, 0);
+  current_status = I_CAL_PARTSTAT_ACCEPTED;
+  lookup_failure = cancelled_current = lookup_absent = FALSE;
+  account = "me@example.org";
+  e_cal_component_alarm_instance_set_rid (e_reminder_data_get_instance (rd), "20261112T100000Z");
+
+  /* Queuing the same key twice while in flight runs only one worker lookup. */
+  queue_reminder_check (self, rd, REMINDER_RECHECK, 0);
+  queue_reminder_check (self, rd, REMINDER_RECHECK, 0);
+  wait_for_checks_idle (self);
+  g_assert_cmpint (g_atomic_int_get (&lookups), ==, 1);
+
+  /* Direct on_changed_cb with NULL application must not zero refresh_timer. */
+  self->application = NULL;
+  self->refresh_timer = 42;
+  on_changed_cb (NULL, self);
+  g_assert_cmpuint (self->refresh_timer, ==, 42);
+  self->refresh_timer = 0;
+
+  /* on_open_action passes :rid for generated recurring occurrences. */
+  g_signal_connect (app, "activate", G_CALLBACK (on_app_activate), NULL);
+  g_assert_true (g_application_register (app, NULL, NULL));
+  self->application = app;
+  g_autoptr (GSimpleAction) open_action = g_simple_action_new ("open-event", G_VARIANT_TYPE_STRING);
+  g_signal_connect (open_action, "activate", G_CALLBACK (on_open_event_activated), &opened_uuid);
+  g_action_map_add_action (G_ACTION_MAP (app), G_ACTION (open_action));
+  g_autofree gchar *key = reminder_key (rd);
+  g_hash_table_insert (self->shown, g_strdup (key), e_reminder_data_copy (rd));
+  g_autoptr (GVariant) param = g_variant_ref_sink (g_variant_new_string (key));
+  on_open_action (NULL, param, self);
+  g_assert_cmpstr (opened_uuid, ==, "source:test@example.org:20261112T100000Z");
+  e_reminder_data_free (rd);
+}
+
+/* Unit test for the real gcal_reminder_lookup_current() in gcal-reminder-utils.c. */
+static const gchar *ru_master_ics;
+static const gchar *ru_override_ics;
+static ICalTimezone *ru_default_zone;
+
+static gboolean
+test_ru_get_object_sync (ECalClient     *client,
+                         const gchar    *uid,
+                         const gchar    *rid,
+                         ICalComponent **out_icalcomp,
+                         GCancellable   *cancellable,
+                         GError        **error)
+{
+  if (rid && *rid && ru_override_ics)
+    {
+      *out_icalcomp = i_cal_component_new_from_string (ru_override_ics);
+      return TRUE;
+    }
+  if (rid && *rid)
+    {
+      g_set_error_literal (error, E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_OBJECT_NOT_FOUND, "Not found");
+      return FALSE;
+    }
+  if (ru_master_ics)
+    {
+      *out_icalcomp = i_cal_component_new_from_string (ru_master_ics);
+      return TRUE;
+    }
+  g_set_error_literal (error, E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_OBJECT_NOT_FOUND, "Not found");
+  return FALSE;
+}
+
+static ICalTimezone *
+test_ru_get_default_timezone (ECalClient *client)
+{
+  return ru_default_zone ?: i_cal_timezone_get_utc_timezone ();
+}
+
+ICalParameterPartstat test_ru_get_response (ICalComponent *event, const gchar *email);
+gboolean test_ru_set_response (ICalComponent *event, const gchar *email, ICalParameterPartstat status);
+gboolean test_ru_lookup_current (ECalClient *client, ICalComponent *event, ICalComponent **out, GCancellable *cancellable, GError **error);
+gchar *test_ru_dup_account_email (ECalClient *client);
+GDateTime *test_ru_datetime (gint64 seconds);
+
+#define gcal_reminder_get_response test_ru_get_response
+#define gcal_reminder_set_response test_ru_set_response
+#define gcal_reminder_lookup_current test_ru_lookup_current
+#define gcal_reminder_dup_account_email test_ru_dup_account_email
+#define gcal_reminder_datetime test_ru_datetime
+#define e_cal_client_get_object_sync test_ru_get_object_sync
+#define e_cal_client_get_default_timezone test_ru_get_default_timezone
+#include "utils/gcal-reminder-utils.c"
+#undef gcal_reminder_get_response
+#undef gcal_reminder_set_response
+#undef gcal_reminder_lookup_current
+#undef gcal_reminder_dup_account_email
+#undef gcal_reminder_datetime
+#undef e_cal_client_get_object_sync
+#undef e_cal_client_get_default_timezone
+
+static void
+lookup_current_zoned_and_all_day (void)
+{
+  g_autoptr (ICalComponent) out = NULL;
+  g_autoptr (GError) error = NULL;
+
+  ru_default_zone = i_cal_timezone_get_builtin_timezone ("America/New_York");
+  ru_override_ics = NULL;
+
+  /* 1. Zoned recurring series validated via TZID and equivalent UTC RECURRENCE-ID. */
+  ru_master_ics =
+    "BEGIN:VEVENT\r\nUID:zoned@example.org\r\nSUMMARY:NY Daily\r\n"
+    "DTSTART;TZID=America/New_York:20261105T100000\r\n"
+    "DTEND;TZID=America/New_York:20261105T110000\r\n"
+    "RRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n";
+
+  g_autoptr (ICalComponent) req_ny = i_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:zoned@example.org\r\n"
+    "RECURRENCE-ID;TZID=America/New_York:20261106T100000\r\n"
+    "DTSTART;TZID=America/New_York:20261106T100000\r\nEND:VEVENT\r\n");
+  g_assert_true (test_ru_lookup_current (test_client, req_ny, &out, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_nonnull (out);
+  g_clear_object (&out);
+
+  g_autoptr (ICalComponent) req_utc = i_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:zoned@example.org\r\n"
+    "RECURRENCE-ID:20261106T150000Z\r\n"
+    "DTSTART:20261106T150000Z\r\nEND:VEVENT\r\n");
+  g_assert_true (test_ru_lookup_current (test_client, req_utc, &out, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_nonnull (out);
+  g_clear_object (&out);
+
+  /* Non-member occurrence (past COUNT=5) must be rejected. */
+  g_autoptr (ICalComponent) req_bad = i_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:zoned@example.org\r\n"
+    "RECURRENCE-ID:20261120T150000Z\r\n"
+    "DTSTART:20261120T150000Z\r\nEND:VEVENT\r\n");
+  g_assert_false (test_ru_lookup_current (test_client, req_bad, &out, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+  g_clear_error (&error);
+
+  /* 2. All-day recurring series without DTEND (+1 day adjustment). */
+  ru_master_ics =
+    "BEGIN:VEVENT\r\nUID:allday@example.org\r\nSUMMARY:All Day\r\n"
+    "DTSTART;VALUE=DATE:20261105\r\n"
+    "RRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n";
+  g_autoptr (ICalComponent) req_date = i_cal_component_new_from_string (
+    "BEGIN:VEVENT\r\nUID:allday@example.org\r\n"
+    "RECURRENCE-ID;VALUE=DATE:20261106\r\n"
+    "DTSTART;VALUE=DATE:20261106\r\nEND:VEVENT\r\n");
+  g_assert_true (test_ru_lookup_current (test_client, req_date, &out, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_nonnull (out);
+  g_clear_object (&out);
+
+  /* 3. VCALENDAR child override matched by normalized instant across TZID vs UTC. */
+  ru_master_ics =
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+    "BEGIN:VEVENT\r\nUID:zoned@example.org\r\nSUMMARY:NY Daily\r\n"
+    "DTSTART;TZID=America/New_York:20261105T100000\r\n"
+    "DTEND;TZID=America/New_York:20261105T110000\r\n"
+    "RRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n"
+    "BEGIN:VEVENT\r\nUID:zoned@example.org\r\nSUMMARY:NY Daily\r\n"
+    "RECURRENCE-ID;TZID=America/New_York:20261106T100000\r\n"
+    "DTSTART;TZID=America/New_York:20261106T100000\r\n"
+    "DTEND;TZID=America/New_York:20261106T110000\r\n"
+    "STATUS:CANCELLED\r\nEND:VEVENT\r\n"
+    "END:VCALENDAR\r\n";
+  g_assert_true (test_ru_lookup_current (test_client, req_utc, &out, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_nonnull (out);
+  g_assert_cmpint (i_cal_component_get_status (out), ==, I_CAL_STATUS_CANCELLED);
+  g_clear_object (&out);
+
+  ru_master_ics = NULL;
+  ru_default_zone = NULL;
 }
 
 int
@@ -1136,6 +1418,10 @@ main (int argc, char **argv)
   g_test_add_func ("/reminders/muted-source-sends-nothing", muted_source_sends_no_notification);
   g_test_add_func ("/reminders/mute-withdraws-unmute-resumes", muting_withdraws_shown_and_unmuting_resumes);
   g_test_add_func ("/reminders/mute-change-signal-withdraws", mute_change_signal_withdraws_shown);
+  g_test_add_func ("/reminders/describe-when-negative-rounding", describe_when_negative_rounding);
+  g_test_add_func ("/reminders/withdraw-normalized-and-future", withdraw_normalized_and_future);
+  g_test_add_func ("/reminders/inflight-dedup-and-open-rid", inflight_dedup_and_open_generated_rid);
+  g_test_add_func ("/reminders/lookup-current-zoned-and-all-day", lookup_current_zoned_and_all_day);
   int result = g_test_run ();
   g_object_unref (test_client);
   g_object_unref (local_client);

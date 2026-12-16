@@ -180,6 +180,53 @@ my_addresses_fall_back_to_the_backend (void)
   g_assert_cmpuint (reminder_lookups, ==, 1);
 }
 
+static void
+my_addresses_check_parent_source (void)
+{
+  g_autoptr (ESource) parent = e_source_new_with_uid ("parent-collection", NULL, NULL);
+  g_autoptr (ESource) source = e_source_new_with_uid ("child-calendar", NULL, NULL);
+  g_autoptr (GcalCalendar) calendar = NULL;
+  g_auto (GStrv) addresses = NULL;
+
+  e_source_collection_set_identity (e_source_get_extension (parent, E_SOURCE_EXTENSION_COLLECTION), "owner@example.org");
+  e_source_set_parent (source, "parent-collection");
+  calendar = g_initable_new (GCAL_TYPE_STUB_CALENDAR, NULL, NULL,
+                             "source", source,
+                             "parent-source", parent,
+                             NULL);
+
+  reminder_lookups = 0;
+  addresses = gcal_calendar_dup_my_addresses (calendar);
+  g_assert_nonnull (addresses);
+  g_assert_cmpstr (addresses[0], ==, "owner@example.org");
+  g_assert_null (addresses[1]);
+  g_assert_cmpuint (reminder_lookups, ==, 0);
+}
+
+static void
+my_addresses_include_webdav_email (void)
+{
+  g_autoptr (ESource) parent = e_source_new_with_uid ("parent-collection", NULL, NULL);
+  g_autoptr (ESource) source = e_source_new_with_uid ("child-calendar", NULL, NULL);
+  g_autoptr (GcalCalendar) calendar = NULL;
+  g_auto (GStrv) addresses = NULL;
+
+  e_source_collection_set_identity (e_source_get_extension (parent, E_SOURCE_EXTENSION_COLLECTION), "primary@example.org");
+  e_source_webdav_set_email_address (e_source_get_extension (source, E_SOURCE_EXTENSION_WEBDAV_BACKEND), "alias@example.org");
+  e_source_set_parent (source, "parent-collection");
+  calendar = g_initable_new (GCAL_TYPE_STUB_CALENDAR, NULL, NULL,
+                             "source", source,
+                             "parent-source", parent,
+                             NULL);
+
+  reminder_lookups = 0;
+  addresses = gcal_calendar_dup_my_addresses (calendar);
+  g_assert_nonnull (addresses);
+  g_assert_true (gcal_address_is_mine ("mailto:primary@example.org", (const gchar * const *) addresses));
+  g_assert_true (gcal_address_is_mine ("mailto:alias@example.org", (const gchar * const *) addresses));
+  g_assert_cmpuint (reminder_lookups, ==, 0);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -192,5 +239,7 @@ main (int argc, char **argv)
   g_test_add_func ("/invitees/no-addresses", no_addresses);
   g_test_add_func ("/invitees/my-addresses-prefer-source", my_addresses_prefer_the_source_identity);
   g_test_add_func ("/invitees/my-addresses-backend-fallback", my_addresses_fall_back_to_the_backend);
+  g_test_add_func ("/invitees/my-addresses-check-parent-source", my_addresses_check_parent_source);
+  g_test_add_func ("/invitees/my-addresses-include-webdav-email", my_addresses_include_webdav_email);
   return g_test_run ();
 }

@@ -27,10 +27,13 @@
 #include "gcal-application.h"
 #include "gcal-clock.h"
 #include "gcal-debug.h"
+#include "gcal-event-invitees.h"
 #include "gcal-event-popover.h"
+#include "gcal-event-reply.h"
 #include "gcal-event-widget.h"
 #include "gcal-conference-event.h"
 #include "gcal-overflow-bin.h"
+#include "gcal-timeline.h"
 #include "gcal-view.h"
 #include "gcal-utils.h"
 
@@ -78,6 +81,7 @@ struct _GcalEventWidget
   GSignalGroup       *clock_signal_group;
   GSignalGroup       *context_signal_group;
   GSignalGroup       *event_signal_group;
+  GSignalGroup       *timeline_signal_group;
 };
 
 enum
@@ -126,6 +130,79 @@ gcal_event_widget_update_orientation_widgets (GcalEventWidget *self)
     gcal_overflow_bin_set_child (GCAL_OVERFLOW_BIN (self->overflow_bin), self->vertical_box);
   else
     gcal_overflow_bin_set_child (GCAL_OVERFLOW_BIN (self->overflow_bin), self->horizontal_box);
+}
+
+static GcalEventAttendeePartStat
+get_invitation_rsvp_status (GcalEvent *event)
+{
+  GApplication *app = g_application_get_default ();
+  GcalContext *context = GCAL_IS_APPLICATION (app) ? gcal_application_get_context (GCAL_APPLICATION (app)) : NULL;
+  GcalManager *manager = context ? gcal_context_get_manager (context) : NULL;
+  GcalTimeline *timeline = manager ? gcal_manager_get_timeline (manager) : NULL;
+  GcalCalendar *calendar;
+  ICalComponent *component;
+  ICalProperty *organizer;
+  g_auto (GStrv) my_addresses = NULL;
+  gboolean is_organizer;
+
+  if (!event)
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  if (timeline)
+    return gcal_timeline_get_event_rsvp_status (timeline, event);
+
+  calendar = gcal_event_get_calendar (event);
+  if (!calendar)
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  component = e_cal_component_get_icalcomponent (gcal_event_get_component (event));
+  organizer = component ? i_cal_component_get_first_property (component, I_CAL_ORGANIZER_PROPERTY) : NULL;
+  if (!organizer)
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  my_addresses = gcal_calendar_dup_my_addresses (calendar);
+  is_organizer = gcal_address_is_mine (i_cal_property_get_organizer (organizer),
+                                       (const gchar * const *) my_addresses);
+  g_object_unref (organizer);
+  if (is_organizer || !gcal_event_has_my_attendee (event, (const gchar * const *) my_addresses))
+    return GCAL_EVENT_ATTENDEE_PART_NONE;
+
+  return gcal_event_get_my_reply (event, (const gchar * const *) my_addresses);
+}
+
+static void
+update_invitation_status (GcalEventWidget *self)
+{
+  GcalEventAttendeePartStat status;
+
+  gtk_widget_remove_css_class (GTK_WIDGET (self), "invite-pending");
+  gtk_widget_remove_css_class (GTK_WIDGET (self), "invite-tentative");
+  gtk_widget_remove_css_class (GTK_WIDGET (self), "invite-declined");
+  gcal_fading_label_set_strikethrough (GCAL_FADING_LABEL (self->summary_label), FALSE);
+
+  if (!self->event)
+    return;
+
+  status = get_invitation_rsvp_status (self->event);
+
+  switch (status)
+    {
+    case GCAL_EVENT_ATTENDEE_PART_NEEDS_ACTION:
+      gtk_widget_add_css_class (GTK_WIDGET (self), "invite-pending");
+      break;
+
+    case GCAL_EVENT_ATTENDEE_PART_TENTATIVE:
+      gtk_widget_add_css_class (GTK_WIDGET (self), "invite-tentative");
+      break;
+
+    case GCAL_EVENT_ATTENDEE_PART_DECLINED:
+      gtk_widget_add_css_class (GTK_WIDGET (self), "invite-declined");
+      gcal_fading_label_set_strikethrough (GCAL_FADING_LABEL (self->summary_label), TRUE);
+      break;
+
+    default:
+      break;
+    }
 }
 
 static void
@@ -182,6 +259,8 @@ gcal_event_widget_update_style (GcalEventWidget *self)
 
   if (timed)
     gtk_widget_add_css_class (GTK_WIDGET (self), "timed");
+
+  update_invitation_status (self);
 }
 
 static void
@@ -237,7 +316,8 @@ update_color (GcalEventWidget *self)
 
 static gchar *
 event_tooltip_markup (GcalEventWidget *self,
-                      GcalEvent       *event)
+                      GcalEvent       *event,
+                      GcalTimeFormat   time_format)
 {
   g_autoptr (GDateTime) tooltip_start = NULL;
   g_autoptr (GDateTime) tooltip_end = NULL;
@@ -250,7 +330,6 @@ event_tooltip_markup (GcalEventWidget *self,
   GString *tooltip_mesg;
   gboolean allday, multiday, is_ltr;
   guint description_len;
-  GcalContext *context;
 
   tooltip_mesg = g_string_new (NULL);
   escaped_summary = g_markup_escape_text (gcal_event_get_summary (event), -1);
@@ -280,13 +359,12 @@ event_tooltip_markup (GcalEventWidget *self,
     }
   else
     {
-      context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
       tooltip_start = g_date_time_to_local (gcal_event_get_date_start (event));
       tooltip_end = g_date_time_to_local (gcal_event_get_date_end (event));
 
       if (multiday)
         {
-          switch (gcal_context_get_time_format (context))
+          switch (time_format)
             {
             case GCAL_TIME_FORMAT_24H:
               if (is_ltr)
@@ -309,15 +387,15 @@ event_tooltip_markup (GcalEventWidget *self,
                 }
               else
                 {
-                  start = g_date_time_format (tooltip_start, "%P %M:%I %x");
-                  end = g_date_time_format (tooltip_end, "%P %M:%I %x");
+                  start = g_date_time_format (tooltip_start, "%P %I:%M %x");
+                  end = g_date_time_format (tooltip_end, "%P %I:%M %x");
                 }
               break;
             }
         }
       else
         {
-          switch (gcal_context_get_time_format (context))
+          switch (time_format)
             {
             case GCAL_TIME_FORMAT_24H:
               if (is_ltr)
@@ -340,8 +418,8 @@ event_tooltip_markup (GcalEventWidget *self,
                 }
               else
                 {
-                  start = g_date_time_format (tooltip_start, "%P %M:%I ,%x");
-                  end = g_date_time_format (tooltip_end, "%P %M:%I");
+                  start = g_date_time_format (tooltip_start, "%P %I:%M ,%x");
+                  end = g_date_time_format (tooltip_end, "%P %I:%M");
                 }
               break;
             }
@@ -363,6 +441,24 @@ event_tooltip_markup (GcalEventWidget *self,
                               "\n%s - %s",
                               is_ltr ? start : end,
                               is_ltr ? end : start);
+    }
+
+  switch (get_invitation_rsvp_status (event))
+    {
+    case GCAL_EVENT_ATTENDEE_PART_NEEDS_ACTION:
+      g_string_append_printf (tooltip_mesg, "\n<i>%s</i>", _("Awaiting your response"));
+      break;
+
+    case GCAL_EVENT_ATTENDEE_PART_TENTATIVE:
+      g_string_append_printf (tooltip_mesg, "\n<i>%s</i>", _("Maybe"));
+      break;
+
+    case GCAL_EVENT_ATTENDEE_PART_DECLINED:
+      g_string_append_printf (tooltip_mesg, "\n<i>%s</i>", _("Declined"));
+      break;
+
+    default:
+      break;
     }
 
   /* Append event location */
@@ -393,7 +489,7 @@ event_tooltip_markup (GcalEventWidget *self,
             {
               g_autoptr (GString) truncated_location = g_string_new (location);
 
-              if (truncated_location->len > LOCATION_MAX_LEN)
+              if (g_utf8_strlen (truncated_location->str, -1) > LOCATION_MAX_LEN)
                 {
                   char *cut = g_utf8_offset_to_pointer (truncated_location->str, LOCATION_MAX_LEN - 1);
                   g_string_truncate (truncated_location, cut - truncated_location->str);
@@ -482,12 +578,14 @@ on_query_tooltip_cb (GtkWidget       *widget,
                      GtkTooltip      *tooltip,
                      GcalEventWidget *self)
 {
+  GcalContext *context;
   g_autofree char *markup = NULL;
 
   if (!self->event)
     return FALSE;
 
-  markup = event_tooltip_markup (self, self->event);
+  context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
+  markup = event_tooltip_markup (self, self->event, gcal_context_get_time_format (context));
   gtk_tooltip_set_markup (tooltip, markup);
   return TRUE;
 }
@@ -606,18 +704,22 @@ reply_preview_callback (GtkWidget              *event_popover,
                         PreviewData            *data,
                         GcalEventPreviewAction  action)
 {
-  if (data->callback)
-    data->callback (data->event_widget, action, data->user_data);
+  g_autoptr (GtkWidget) popover_ref = g_object_ref (event_popover);
+  g_autoptr (GcalEventWidget) event_widget = g_object_ref (data->event_widget);
+  GcalEventPreviewCallback callback = data->callback;
+  gpointer user_data = data->user_data;
 
-  g_signal_handlers_disconnect_by_data (event_popover, data);
+  g_signal_handlers_disconnect_by_data (popover_ref, data);
 
-  gtk_popover_popdown (GTK_POPOVER (event_popover));
-  gtk_widget_unparent (event_popover);
-  gtk_accessible_update_state (GTK_ACCESSIBLE (data->event_widget),
+  if (callback)
+    callback (event_widget, action, user_data);
+
+  gtk_popover_popdown (GTK_POPOVER (popover_ref));
+  if (gtk_widget_get_parent (popover_ref) != NULL)
+    gtk_widget_unparent (popover_ref);
+  gtk_accessible_update_state (GTK_ACCESSIBLE (event_widget),
                                GTK_ACCESSIBLE_STATE_PRESSED, FALSE,
                                -1);
-
-  g_clear_pointer (&data, g_free);
 }
 
 
@@ -783,6 +885,7 @@ gcal_event_widget_dispose (GObject *object)
   g_clear_object (&self->clock_signal_group);
   g_clear_object (&self->context_signal_group);
   g_clear_object (&self->event_signal_group);
+  g_clear_object (&self->timeline_signal_group);
 
   g_clear_pointer (&self->preview_popover, gtk_widget_unparent);
   g_clear_pointer (&self->overflow_bin, gtk_widget_unparent);
@@ -800,6 +903,8 @@ gcal_event_widget_finalize (GObject *object)
 
   /* releasing properties */
   g_clear_pointer (&self->css_class, g_free);
+  gcal_clear_date_time (&self->dt_start);
+  gcal_clear_date_time (&self->dt_end);
   g_clear_object (&self->event);
 
   G_OBJECT_CLASS (gcal_event_widget_parent_class)->finalize (object);
@@ -912,7 +1017,11 @@ gcal_event_widget_init (GcalEventWidget *self)
                                   G_CALLBACK (update_color),
                                   self);
 
-
+  self->timeline_signal_group = g_signal_group_new (GCAL_TYPE_TIMELINE);
+  g_signal_group_connect_swapped (self->timeline_signal_group,
+                                  "pending-replies-changed",
+                                  G_CALLBACK (update_invitation_status),
+                                  self);
 }
 
 GtkWidget*
@@ -1080,6 +1189,7 @@ gcal_event_widget_show_preview (GcalEventWidget          *self,
 
   self->preview_popover = gcal_event_popover_new (self->event);
   g_object_add_weak_pointer (G_OBJECT (self->preview_popover), (gpointer *) &self->preview_popover);
+  g_object_set_data_full (G_OBJECT (self->preview_popover), "preview-data", data, g_free);
 
   gtk_widget_set_parent (self->preview_popover, GTK_WIDGET (self));
   g_signal_connect (self->preview_popover, "closed", G_CALLBACK (on_event_popover_closed_cb), data);
@@ -1091,6 +1201,18 @@ gcal_event_widget_show_preview (GcalEventWidget          *self,
                                -1);
 
   GCAL_EXIT;
+}
+
+gchar *
+gcal_event_widget_dup_tooltip_markup (GcalEventWidget *self,
+                                      GcalTimeFormat   time_format)
+{
+  g_return_val_if_fail (GCAL_IS_EVENT_WIDGET (self), NULL);
+
+  if (!self->event)
+    return NULL;
+
+  return event_tooltip_markup (self, self->event, time_format);
 }
 
 /**
@@ -1128,6 +1250,8 @@ gcal_event_widget_set_event (GcalEventWidget *self,
   if (event)
     {
       GcalContext *context = gcal_application_get_context (GCAL_DEFAULT_APPLICATION);
+      GcalManager *manager = context ? gcal_context_get_manager (context) : NULL;
+      GcalTimeline *timeline = manager ? gcal_manager_get_timeline (manager) : NULL;
 
       gcal_event_widget_set_date_start (self, gcal_event_get_date_start (event));
       gcal_event_widget_set_date_end (self, gcal_event_get_date_end (event));
@@ -1135,6 +1259,7 @@ gcal_event_widget_set_event (GcalEventWidget *self,
       g_signal_group_set_target (self->context_signal_group, context);
       g_signal_group_set_target (self->clock_signal_group, gcal_context_get_clock (context));
       g_signal_group_set_target (self->event_signal_group, event);
+      g_signal_group_set_target (self->timeline_signal_group, timeline);
 
       update_color (self);
       gcal_event_widget_update_orientation_widgets (self);
@@ -1160,6 +1285,8 @@ gcal_event_widget_set_event (GcalEventWidget *self,
       g_signal_group_set_target (self->context_signal_group, NULL);
       g_signal_group_set_target (self->clock_signal_group, NULL);
       g_signal_group_set_target (self->event_signal_group, NULL);
+      g_signal_group_set_target (self->timeline_signal_group, NULL);
+      update_invitation_status (self);
     }
 
   g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_EVENT]);

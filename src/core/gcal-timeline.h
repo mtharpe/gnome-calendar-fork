@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include "gcal-enums.h"
 #include "gcal-range.h"
 #include "gcal-types.h"
 
@@ -62,7 +63,26 @@ gboolean             gcal_timeline_get_expand_recurrences         (GcalTimeline 
 gboolean             gcal_timeline_event_is_declined              (GcalTimeline           *self,
                                                                    GcalEvent              *event);
 
-/* A pending decline is hidden before the EDS write has landed. */
+/* Optimistic invitation replies: reflected across timeline filtering, event
+ * widgets, popovers, and the invitation inbox until EDS delivers the updated
+ * component. */
+void                      gcal_timeline_set_pending_reply        (GcalTimeline              *self,
+                                                                  const gchar               *uid,
+                                                                  GcalEventAttendeePartStat  reply);
+
+void                      gcal_timeline_confirm_pending_reply    (GcalTimeline              *self,
+                                                                  const gchar               *uid);
+
+void                      gcal_timeline_remove_pending_reply     (GcalTimeline              *self,
+                                                                  const gchar               *uid);
+
+GcalEventAttendeePartStat gcal_timeline_get_effective_reply      (GcalTimeline              *self,
+                                                                  GcalEvent                 *event);
+
+GcalEventAttendeePartStat gcal_timeline_get_event_rsvp_status    (GcalTimeline              *self,
+                                                                  GcalEvent                 *event);
+
+/* Legacy decline helpers; delegate to the unified pending-reply table. */
 void                 gcal_timeline_add_pending_decline            (GcalTimeline           *self,
                                                                    const gchar            *uid);
 
@@ -71,6 +91,8 @@ void                 gcal_timeline_remove_pending_decline         (GcalTimeline 
 
 gboolean             gcal_timeline_event_is_pending_declined      (GcalTimeline           *self,
                                                                    GcalEvent              *event);
+
+GListModel*          gcal_timeline_get_events_model               (GcalTimeline           *self);
 
 GcalEvent*           gcal_timeline_dup_event_by_uid               (GcalTimeline           *self,
                                                                    const gchar            *uid);

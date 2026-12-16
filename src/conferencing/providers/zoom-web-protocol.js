@@ -86,8 +86,9 @@
         if (typeof host !== 'string' || (host && host !== expected.subject))
             return {error: 'identity_mismatch'};
         const date = formatDate(request?.startDate, model.formDate);
-        if (!date)
+        if (!date || (model.hourUnit !== 12 && model.hourUnit !== 24))
             return {error: 'unsupported', detail: 'date_format'};
+        const hourUnit = model.hourUnit;
         if (typeof request.title !== 'string' || !request.title.trim() || request.title.length > 200 || request.title.includes('\0'))
             return {error: 'unsupported', detail: 'request_title'};
         if (typeof request.startTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(request.startTime) ||
@@ -117,11 +118,13 @@
             if (blocked)
                 return {error: 'unsupported', detail};
         }
-        for (const name of ['topic', 'startDate', 'startTime', 'startTime2', 'duration', 'timezone', 'meetingId', 'recurring']) {
+        const requiredFields = ['topic', 'startDate', 'startTime', ...(hourUnit === 12 ? ['startTime2'] : []), 'duration', 'timezone', 'meetingId', 'recurring'];
+        for (const name of requiredFields) {
             if (!meeting[name] || typeof meeting[name] !== 'object' || Array.isArray(meeting[name]))
                 return {error: 'unsupported', detail: 'missing_' + name};
         }
-        const lockedField = ['topic', 'startDate', 'startTime', 'startTime2', 'duration', 'timezone'].find(name => meeting[name].disabled === true);
+        const editableFields = ['topic', 'startDate', 'startTime', ...(hourUnit === 12 ? ['startTime2'] : []), 'duration', 'timezone'];
+        const lockedField = editableFields.find(name => meeting[name].disabled === true);
         if (lockedField)
             return {error: 'unsupported', detail: 'locked_' + lockedField};
         if (request.recurring && (meeting.recurring.disabled === true || !meeting.recurringType ||
@@ -151,8 +154,12 @@
         const [hour, minute] = request.startTime.split(':');
         payload.topic.value = request.title;
         payload.startDate.value = date;
-        payload.startTime.value = `${+hour % 12 || 12}:${minute}`;
-        payload.startTime2.value = +hour >= 12 ? 'PM' : 'AM';
+        if (hourUnit === 24) {
+            payload.startTime.value = `${hour}:${minute}`;
+        } else {
+            payload.startTime.value = `${+hour % 12 || 12}:${minute}`;
+            payload.startTime2.value = +hour >= 12 ? 'PM' : 'AM';
+        }
         payload.duration.value = request.duration;
         payload.timezone.value = request.timezone;
         payload.meetingId.value = false;
@@ -171,10 +178,12 @@
     }
 
     async function readJson(response) {
-        if (response.status === 401 || response.status === 403 || !(response.headers.get('Content-Type') || '').includes('application/json'))
+        if (response.status === 401 || response.status === 403)
             throw {code: 'auth_required'};
         if (response.status < 200 || response.status >= 300)
             throw {code: 'remote_failure'};
+        if (!(response.headers.get('Content-Type') || '').includes('application/json'))
+            throw {code: 'auth_required'};
         const reader = response.body.getReader();
         const chunks = [];
         let size = 0;
@@ -250,17 +259,38 @@
         const meeting = draft?.errorCode === 0 && draft.result?.meeting;
         if (!meeting || typeof meeting !== 'object')
             return null;
+        const hourUnit = model?.hourUnit;
+        if (hourUnit !== 12 && hourUnit !== 24)
+            return null;
+        if (meeting.meetingId?.value !== false)
+            return null;
+        if (!meeting.recurring || typeof meeting.recurring !== 'object')
+            return null;
+        const recurring = meeting.recurring.value === true;
+        if (!recurring && ![false, null].includes(meeting.recurring.value))
+            return null;
+        if (recurring && meeting.recurringType?.value !== 'CLASSIC')
+            return null;
         const hostField = meeting.scheduleFor?.value ?? meeting.hostId?.value ?? meeting.host_id?.value ??
             meeting.hostId ?? meeting.host_id ?? draft.result.hostId ?? draft.result.host_id;
         const clock = typeof meeting.startTime?.value === 'string' && meeting.startTime.value.match(/^(\d{1,2}):([0-5]\d)$/);
-        const meridiem = meeting.startTime2?.value;
         const date = parseDate(meeting.startDate?.value, model?.formDate);
         if (typeof hostField !== 'string' || !hostField || typeof meeting.topic?.value !== 'string' || !date || !clock ||
-            !['AM', 'PM'].includes(meridiem) || +clock[1] < 1 || +clock[1] > 12 || typeof meeting.timezone?.value !== 'string')
+            typeof meeting.timezone?.value !== 'string')
             return null;
-        const hour = (+clock[1] % 12) + (meridiem === 'PM' ? 12 : 0);
+        let hour;
+        if (hourUnit === 24) {
+            if (+clock[1] < 0 || +clock[1] > 23)
+                return null;
+            hour = +clock[1];
+        } else {
+            const meridiem = meeting.startTime2?.value;
+            if (!['AM', 'PM'].includes(meridiem) || +clock[1] < 1 || +clock[1] > 12)
+                return null;
+            hour = (+clock[1] % 12) + (meridiem === 'PM' ? 12 : 0);
+        }
         return {host: hostField, topic: meeting.topic.value, startDate: date,
-            startTime: `${String(hour).padStart(2, '0')}:${clock[2]}`, timezone: meeting.timezone.value};
+            startTime: `${String(hour).padStart(2, '0')}:${clock[2]}`, timezone: meeting.timezone.value, recurring};
     }
 
     async function readBackCreated(model, id, fetcher) {
@@ -290,7 +320,7 @@
         }
         const join = result.joinLink;
         const uri = typeof join === 'string' && join.length <= 4096 &&
-            join.match(/^https:\/\/(?:[a-z0-9-]+\.)?zoom\.us\/j\/([0-9]{9,11})(?:\?([^#\s]*))?$/i);
+            join.match(/^https:\/\/(?:[a-z0-9-]+\.)*zoom\.(?:us|com)\/j\/([0-9]{9,11})(?:\?([^#\s]*))?$/i);
         if (!uri || uri[1] !== id)
             return unknown;
         try {
@@ -404,7 +434,7 @@
             const readBack = await readBackCreated(model, saved.remoteId, fetcher);
             if (!readBack)
                 return {error: 'unknown_outcome'};
-            return {...saved, ownerSubject: readBack.host, readBack, recurring: request.recurring};
+            return {...saved, ownerSubject: readBack.host, readBack, recurring: readBack.recurring};
         } catch (_) {
             return {error: 'unknown_outcome'};
         }
