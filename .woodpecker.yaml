@@ -1,0 +1,37 @@
+when:
+  - event: push
+  - event: pull_request
+  - event: manual
+
+steps:
+  - name: ci-self-tests
+    image: cimg/python:3.12
+    environment:
+      CALENDAR_CI: "1"
+    commands:
+      - pip install --quiet pyyaml
+      - |
+        python3 -I tools/ci/test-check-test-results.py
+        python3 tools/ci/test-bwrap-wrap.py
+        python3 -I tools/ci/test-sprite-lease.py
+        python3 -I tools/ci/test-release-transaction.py
+
+  - name: sdk-tests
+    image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+    environment:
+      CALENDAR_CI: "1"
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    commands:
+      - |
+        bash -euo pipefail -c '
+          touch /.dockerenv
+          dnf install -y --setopt=install_weak_deps=False             gcc meson ninja-build pkgconf-pkg-config git gettext             blueprint-compiler glib2-devel gtk4-devel libadwaita-devel             gsettings-desktop-schemas-devel evolution-data-server-devel             libical-devel libsoup3-devel json-glib-devel webkitgtk6.0-devel             sqlite-devel libsecret-devel fribidi-devel libgweather4-devel             geoclue2-devel dbus-daemon glibc-langpack-en mesa-dri-drivers             gjs appstream python3 tzdata
+          ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+          meson setup .superpowers/build-sdk -Dprofile=development --prefix=/usr
+          ninja -C .superpowers/build-sdk -k 0
+          status=0
+          sh tools/ci/run-sdk-tests-container.sh || status=$?
+          echo "meson test exit status: $status (judged against tools/ci/known-failures.txt)"
+          python3 tools/ci/check-test-results.py --exact --skips tools/ci/expected-skips.txt .superpowers/build-sdk/meson-logs/testlog.json tools/ci/known-failures.txt
+        '
